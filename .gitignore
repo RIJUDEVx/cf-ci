@@ -1,0 +1,12 @@
+node_modules
+.alchemy
+dist
+.token
+*.log
+.env*
+.secrets
+spikes/*/node_modules
+packages/server/src/generated
+.envrc.local
+.private
+spikes

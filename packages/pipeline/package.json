@@ -1,0 +1,1 @@
+{ "name": "@cf-ci/pipeline", "version": "0.0.0", "private": true, "type": "module", "exports": { ".": "./src/index.ts" }, "dependencies": { "effect": "catalog:", "@cf-ci/plan": "workspace:*" } }

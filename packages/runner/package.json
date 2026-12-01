@@ -1,0 +1,1 @@
+{ "name": "@cf-ci/runner", "version": "0.0.0", "private": true, "type": "module", "exports": { ".": "./src/index.ts" }, "scripts": { "bundle": "node scripts/bundle.mjs" }, "dependencies": { "effect": "catalog:", "@effect/platform-node": "catalog:", "esbuild": "catalog:", "@cf-ci/plan": "workspace:*", "@cf-ci/pipeline": "workspace:*" } }

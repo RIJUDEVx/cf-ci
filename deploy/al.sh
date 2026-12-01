@@ -1,0 +1,10 @@
+#!/bin/bash
+# al.sh <alchemy args>. Credentials are read for this one command only and never printed.
+set -euo pipefail
+cd "$(dirname "$0")"
+[ -f ../.secrets/app.env ] || { mkdir -p -m 700 ../.secrets; umask 077; printf 'GITHUB_APP_ID=0\nGITHUB_APP_KEY_B64=%s\nGITHUB_WEBHOOK_SECRET=%s\nCF_CI_SIGNING_KEY=%s\nCF_CI_OPERATOR_TOKEN=%s\n' "$(printf placeholder | base64)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" "$(openssl rand -hex 32)" > ../.secrets/placeholder.env; }
+set -a; if [ -f ../.secrets/app.env ]; then . ../.secrets/app.env; else . ../.secrets/placeholder.env; fi; set +a
+export GITHUB_APP_KEY="$(printf '%s' "$GITHUB_APP_KEY_B64" | base64 -d)"; unset GITHUB_APP_KEY_B64
+export CF_CI_STAGE="${CF_CI_STAGE:-dev}" CF_CI_PUBLIC_URL="${CF_CI_PUBLIC_URL:?set it to the Worker URL}"
+export CI=true CLOUDFLARE_ACCOUNT_ID="${CLOUDFLARE_ACCOUNT_ID:?}" CLOUDFLARE_API_TOKEN="$(cat "${CLOUDFLARE_API_TOKEN_FILE:?}")"
+exec pnpm exec alchemy "$@" --no-input

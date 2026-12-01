@@ -1,0 +1,146 @@
+import * as Effect from "effect/Effect"
+import * as Redacted from "effect/Redacted"
+import * as Schema from "effect/Schema"
+import * as Stream from "effect/Stream"
+import * as HttpBody from "effect/http/HttpBody"
+import * as HttpClient from "effect/http/HttpClient"
+import * as HttpClientRequest from "effect/http/HttpClientRequest"
+
+/**
+ * Smart-HTTP git through our own host, so a sandbox never holds a GitHub credential and the same route works on
+ * every platform. Only three endpoints exist: `info/refs`, `git-upload-pack` (read), and `git-receive-pack`
+ * (write only). The upstream URL is built from validated parts and always points at github.com.
+ */
+
+export class GitProxyRefused extends Schema.TaggedError<GitProxyRefused>()("GitProxyRefused", {
+  status: Schema.Number,
+  reason: Schema.String,
+}) {}
+
+export class GitProxyUpstream extends Schema.TaggedError<GitProxyUpstream>()("GitProxyUpstream", {
+  status: Schema.Number,
+  reason: Schema.String,
+}) {}
+
+export interface LeaseGrant {
+  readonly owner: string
+  readonly repo: string
+  readonly contents: "read" | "write"
+}
+
+const NAME = /^[A-Za-z0-9._-]+$/
+
+/** Validates a lease's repository ("owner/repo") and contents permission. Anything else is refused. */
+export const parseLeaseGrant = (input: { readonly repository: string; readonly contents: string }): Effect.Effect<LeaseGrant, GitProxyRefused> => {
+  const [owner, repo, extra] = input.repository.split("/")
+  if (owner === undefined || repo === undefined || extra !== undefined) {
+    return Effect.fail(new GitProxyRefused({ status: 400, reason: "repository must be owner/repo" }))
+  }
+  if (!NAME.test(owner) || !NAME.test(repo) || owner === "." || repo === "." || owner === ".." || repo === "..") {
+    return Effect.fail(new GitProxyRefused({ status: 400, reason: "repository name has characters outside [A-Za-z0-9._-]" }))
+  }
+  if (input.contents !== "read" && input.contents !== "write") {
+    return Effect.fail(new GitProxyRefused({ status: 400, reason: "contents must be read or write" }))
+  }
+  return Effect.succeed({ owner, repo, contents: input.contents })
+}
+
+const FORWARDED_REQUEST_HEADERS = ["content-type", "content-encoding", "accept", "git-protocol"] as const
+const FORWARDED_RESPONSE_HEADERS = ["content-type", "cache-control", "expires", "pragma"] as const
+const UPSTREAM = "https://github.com"
+
+const base64 = (text: string): string => {
+  const bytes = new TextEncoder().encode(text)
+  let binary = ""
+  for (const b of bytes) binary += String.fromCharCode(b)
+  return btoa(binary)
+}
+
+/**
+ * Turns an incoming git smart-HTTP request into the matching github.com request, streaming in both directions.
+ * `token` is called with the permission this request needs, and only after the request has been accepted, so a
+ * refused request never mints a token.
+ */
+export const gitProxy = <E>(input: {
+  readonly request: Request
+  readonly grant: LeaseGrant
+  readonly token: (contents: "read" | "write") => Effect.Effect<Redacted.Redacted<string>, E>
+}): Effect.Effect<Response, GitProxyRefused | GitProxyUpstream, HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const { owner, repo, contents } = input.grant
+    // The URL is normalized by the parser, so `..` and %2e cannot reach a different repository: the exact
+    // path comparisons below then refuse anything that is not one of the three endpoints.
+    const incoming = new URL(input.request.url)
+    const prefix = `/git/${owner}/${repo}`
+    const method = input.request.method
+    const path = incoming.pathname
+
+    let upstreamPath: string
+    let needs: "read" | "write"
+    let verb: "GET" | "POST"
+    if (path === `${prefix}/info/refs`) {
+      if (method !== "GET") return yield* new GitProxyRefused({ status: 405, reason: "info/refs is GET" })
+      verb = "GET"
+      const names = [...incoming.searchParams.keys()]
+      if (names.length !== 1 || names[0] !== "service") {
+        return yield* new GitProxyRefused({ status: 400, reason: "info/refs takes only service" })
+      }
+      const service = incoming.searchParams.get("service")
+      if (service === "git-upload-pack") needs = "read"
+      else if (service === "git-receive-pack") needs = "write"
+      else return yield* new GitProxyRefused({ status: 403, reason: "unknown git service" })
+      upstreamPath = `/${owner}/${repo}.git/info/refs?service=${service}`
+    } else if (path === `${prefix}/git-upload-pack`) {
+      if (method !== "POST") return yield* new GitProxyRefused({ status: 405, reason: "git-upload-pack is POST" })
+      verb = "POST"
+      needs = "read"
+      upstreamPath = `/${owner}/${repo}.git/git-upload-pack`
+    } else if (path === `${prefix}/git-receive-pack`) {
+      if (method !== "POST") return yield* new GitProxyRefused({ status: 405, reason: "git-receive-pack is POST" })
+      verb = "POST"
+      needs = "write"
+      upstreamPath = `/${owner}/${repo}.git/git-receive-pack`
+    } else {
+      return yield* new GitProxyRefused({ status: 404, reason: "not a git endpoint for this repository" })
+    }
+    if (needs === "write" && contents !== "write") {
+      return yield* new GitProxyRefused({ status: 403, reason: "lease does not grant contents: write" })
+    }
+
+    const http = yield* HttpClient.HttpClient
+    const token = yield* input.token(needs).pipe(
+      Effect.mapError(() => new GitProxyUpstream({ status: 502, reason: "installation token unavailable" })),
+    )
+    const headers: Record<string, string> = {
+      authorization: `Basic ${base64(`x-access-token:${Redacted.value(token)}`)}`,
+      "user-agent": "cf-ci-git-proxy",
+    }
+    for (const name of FORWARDED_REQUEST_HEADERS) {
+      const value = input.request.headers.get(name)
+      if (value !== null) headers[name] = value
+    }
+
+    let req = HttpClientRequest.make(verb)(`${UPSTREAM}${upstreamPath}`, { headers })
+    if (verb === "POST") {
+      const body = input.request.body
+      if (body !== null) {
+        const stream = Stream.fromReadableStream({ evaluate: () => body, onError: (e) => e })
+        req = HttpClientRequest.setBody(HttpBody.stream(stream, input.request.headers.get("content-type") ?? undefined))(req)
+      }
+    }
+
+    const response = yield* http.execute(req).pipe(
+      Effect.mapError(() => new GitProxyUpstream({ status: 502, reason: "upstream request failed" })),
+    )
+    // Redirects are never followed: a 3xx would carry credentials to wherever it points.
+    if (response.status >= 300 && response.status < 400) {
+      return yield* new GitProxyUpstream({ status: 502, reason: "upstream redirected; refused" })
+    }
+    const outHeaders = new Headers()
+    for (const name of FORWARDED_RESPONSE_HEADERS) {
+      const value = response.headers[name]
+      if (value !== undefined) outHeaders.set(name, value)
+    }
+    const body = Stream.toReadableStream(response.stream)
+    return new Response(body, { status: response.status, headers: outHeaders })
+  })

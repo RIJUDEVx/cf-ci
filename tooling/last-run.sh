@@ -1,0 +1,2 @@
+#!/bin/bash
+cd "$(dirname "$0")"; id=${1:-$(./api.sh /api/runs | jq -r '.runs[0].id')}; ./api.sh /api/runs/$id | jq -r '"\(.run.id) \(.run.status) \(.run.title)",(.problems[]|tostring),(.jobs[]|"\(.name) \(.status)\(if .reusedFrom then " REUSED" else "" end) \(.reason // "") overhead=\(.overheadMs) launch=\((.startedAt//0)-(.queuedAt//0)) run=\((.finishedAt//0)-(.startedAt//0)) | \([.steps[]|"\(.name) \(.status) \((.finishedAt//0)-(.startedAt//0))"]|join(", "))")'

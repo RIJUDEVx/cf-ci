@@ -1,0 +1,23 @@
+{
+  "name": "cf-ci",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "packageManager": "pnpm@12.6.0",
+  "engines": {
+    "node": ">=24"
+  },
+  "scripts": {
+    "check-types": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/server/tsconfig.json",
+    "test": "vitest run",
+    "check": "pnpm check-types && pnpm test",
+    "build": "node tooling/build-assets.mjs"
+  },
+  "devDependencies": {
+    "@types/node": "catalog:",
+    "effect": "catalog:",
+    "typescript": "catalog:",
+    "vitest": "catalog:",
+    "@cf-ci/github": "workspace:*"
+  }
+}
