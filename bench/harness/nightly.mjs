@@ -170,10 +170,11 @@ export function metricsFromResult(raw) {
   put("docker_cached", at(b, "docker", "cached_seconds") ?? extra.docker_cached)
   put("queue", extra.queue ?? at(raw, "timing", "queue_seconds"))
 
-  const ciJob = ["redis_build", "posthog_lint", "zod_test"]
+  // runnersbench's CI job is the sum of all four workloads, typecheck included.
+  const ciJob = ["redis_build", "posthog_lint", "posthog_typecheck", "zod_test"]
     .map((key) => out[key])
     .filter((v) => typeof v === "number")
-  if (ciJob.length === 3) out.ci_job = ciJob.reduce((a, b) => a + b, 0)
+  if (ciJob.length === 4) out.ci_job = ciJob.reduce((a, b) => a + b, 0)
   const price = finite(at(raw, "spec", "price_per_minute"))
   if (price !== undefined && out.ci_job !== undefined) out.ci_cost = (price * out.ci_job) / 60
 

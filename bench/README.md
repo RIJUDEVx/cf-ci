@@ -94,10 +94,12 @@ and Workers/Durable Objects and logs are billed separately. These extra costs ar
 `pricing_caveat`, so cf-ci is shown but is never the "cheapest" winner on the page.
 
 Derived costs use runnersbench's rule: `price_per_minute × billed_seconds / 60`, with
-`billed_seconds = ceil(duration)` for per-second billing. `ci_job` is the Redis build plus
-PostHog lint plus Zod tests. The 2026-12-04 run measured 130.5 s, so `ci_cost` is
-`$0.006684 × ceil(130.54 s) / 60 = $0.0146`. `nightly.mjs` recomputes both from cf-ci's own
-price after every run.
+`billed_seconds = ceil(duration)` for per-second billing. As in runnersbench, `ci_job` is the
+Redis build plus PostHog lint plus PostHog typecheck plus Zod tests; `nightly.mjs` recomputes it
+and `ci_cost` from cf-ci's own price after every run. (The earlier 130.5 s sequential figure left
+typecheck out, so it understated the job.) The fanned-out `bench-ci` run prices every machine's
+workload seconds as `ci_cost` and keeps the real bill, setup included, as `ci_cost_billed`
+(`ci-result.mjs`).
 
 Disk, fsync and the workloads on the page come from `bench-disk`, which runs the suite on the job
 disk with fsync kept. The default `bench` pipeline gets the same workload times, but its disk

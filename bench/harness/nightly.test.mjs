@@ -64,8 +64,11 @@ test("metricsFromResult maps the runnersbench v6 schema to flat page metrics", (
   assert.equal(m.cache_restore, 5.5)
   assert.equal(m.docker_cached, 5.5)
   assert.equal(m.queue, 1.3)
-  assert.equal(m.ci_job, 23.8 + 4.2 + 18.6)
-  assert.equal(m.ci_cost, (0.0067 * (23.8 + 4.2 + 18.6)) / 60)
+  // Typecheck is part of runnersbench's CI job; leaving it out would rank cf-ci on less work.
+  assert.equal(m.ci_job, 23.8 + 4.2 + 12.4 + 18.6)
+  assert.equal(m.ci_cost, (0.0067 * (23.8 + 4.2 + 12.4 + 18.6)) / 60)
+  const { posthog_typecheck: _, ...withoutTypecheck } = result.benchmarks
+  assert.equal(metricsFromResult({ ...result, benchmarks: withoutTypecheck }).ci_job, undefined)
 })
 
 test("findRegressions catches both slowdowns and throughput drops without false positives", () => {

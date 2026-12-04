@@ -96,18 +96,29 @@ one workload time (the slowest shard) and rejects incomplete samples.
 ## Results
 
 Current medians are in [`cf-ci.json`](cf-ci.json) and on the page, measured at round `r0` on
-2026-12-04. The fanned-out CI job is **64.03 s, 1st of 23**. Per-sample CI job times were 57.06,
-73.76 and 64.03 s; Zod 64.03 s, PostHog lint 10.64 s and typecheck 37.93 s.
+2026-12-04. The fanned-out CI job — the slowest of Redis, lint, typecheck and Zod, matching
+runnersbench's sum of all four — is **64.03 s, 1st of 23** (field median 127.67 s). Per-sample CI
+job times were 57.06, 73.76 and 64.03 s; Zod 64.03 s, PostHog lint 10.64 s and typecheck 37.93 s.
 
-**Cost is priced across all eight machines**, not the slowest one: `$0.006684 × Σ ceil(wall seconds
-of the 8 jobs) / 60 = $0.0673`. That is 23rd of 23, and deliberately so — reporting one machine's
-time would have understated the run by about 8×. `page.mjs` preserves this explicit cost instead
-of re-deriving it from the CI job time.
+**The 1st place comes from fan-out alone; each machine is slow.** The Redis build took 55.3 s
+against 22.6 s on the field's fastest runners, and one third of the Zod suite took 40–74 s on a
+cf-ci container, while the whole suite takes about 31 s on those runners. Across the eight
+machines a sample did 256–321 s of workload, against about 172 s for GitHub's single sequential
+runner. We have not yet established whether that is host contention or vCPUs that are not full
+cores.
+
+**Cost** is priced the way runnersbench prices other runners (price × ceil(measured workload
+seconds) / 60, setup excluded), summed over all eight machines: **$0.0334, 21st of 23** (field
+median $0.0139, GitHub $0.036). The real bill also pays for every machine's setup and is recorded
+separately as `ci_cost_billed`: **$0.0673** (range $0.0586–$0.0722). It is not on the page because
+no other runner's published cost includes setup. `page.mjs` keeps the explicit `ci_cost` rather
+than deriving one machine's cost from the CI job time.
 
 **Caveat:** other runners execute the workloads sequentially on one machine, while cf-ci fans them
 out and shards each suite across containers, so the time and cost rows are not strictly
 apples-to-apples. Directory sharding can miss cross-directory diagnostics. The sequential suite
-remains the comparable measurement (`130.54 s` CI job before tuning).
+remains the comparable measurement (`130.54 s` before tuning, but that figure left typecheck out;
+it needs a re-run under the four-workload definition).
 
 | Metric | cf-ci (2026-12-03) | Field median | GitHub |
 | --- | --- | --- | --- |

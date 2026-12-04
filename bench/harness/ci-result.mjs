@@ -4,8 +4,12 @@
  *
  * Each sample starts eight 4-vCPU jobs: one Redis build, two lint shards, two typecheck shards and
  * three Zod shards. Workloads use adapters that import the untouched vendored run.py. A sharded
- * workload's time is the slowest shard; the CI job is the slowest of Redis, lint and Zod (the
- * parallel equivalent of runnersbench's sum). Cost prices all eight machines, not just one.
+ * workload's time is the slowest shard; the CI job is the slowest of Redis, lint, typecheck and Zod
+ * (the parallel equivalent of runnersbench's sum of all four).
+ *
+ * `ci_cost` follows runnersbench's rule (price × measured workload seconds, setup excluded), summed
+ * over all eight machines. The real bill, which also pays for every machine's setup, is kept apart
+ * as `ci_cost_billed`: other runners' published cost leaves setup out, so it is not comparable.
  *
  * Usage: node bench/harness/ci-result.mjs <log-file> [cf-ci.json]
  */
@@ -31,18 +35,19 @@ const SOURCE = {
   compile_redis: "compile_redis",
 }
 const EXPECTED = { redis: 1, lint: 2, typecheck: 2, zod: 3 }
-const JOB_KEYS = ["redis_build", "posthog_lint", "zod_test"]
+const JOB_KEYS = ["redis_build", "posthog_lint", "posthog_typecheck", "zod_test"]
 
 /** Requires every expected job line; a missing shard makes the sample incomplete, not a fast one. */
 export function collectCi(log) {
   const samples = new Map()
   const ensure = (sample) => {
-    if (!samples.has(sample)) samples.set(sample, { metrics: {}, counts: {}, walls: [] })
+    if (!samples.has(sample)) samples.set(sample, { metrics: {}, counts: {}, walls: [], work: 0 })
     return samples.get(sample)
   }
   const add = (sample, source, metric, seconds, wall) => {
     const s = ensure(sample)
     s.counts[source] = (s.counts[source] ?? 0) + 1
+    s.work += seconds
     if (typeof s.metrics[metric] !== "number" || seconds > s.metrics[metric]) s.metrics[metric] = seconds
     if (typeof wall === "number" && Number.isFinite(wall)) s.walls.push(wall)
   }
@@ -82,7 +87,7 @@ export function collectCi(log) {
   const complete = [...samples.entries()].filter(([, s]) =>
     Object.entries(EXPECTED).every(([source, count]) => s.counts[source] === count) && s.walls.length === 8,
   )
-  return complete.map(([, s]) => ({ ...s.metrics, _walls: s.walls }))
+  return complete.map(([, s]) => ({ ...s.metrics, _walls: s.walls, _work: s.work }))
 }
 
 export function summarize(samples, pricePerMinute) {
@@ -99,10 +104,14 @@ export function summarize(samples, pricePerMinute) {
   ranges.ci_job = [Math.min(...jobTimes), Math.max(...jobTimes)]
   if (typeof pricePerMinute === "number" && Number.isFinite(pricePerMinute)) {
     const cost = (seconds) => (pricePerMinute * Math.ceil(seconds)) / 60
-    // Eight machines were billed, so price their summed wall time, not the slowest one's.
-    const costs = samples.map((s) => cost(s._walls.reduce((total, wall) => total + wall, 0)))
+    // Comparable: every machine's measured workload seconds, priced the way runnersbench prices one.
+    const costs = samples.map((s) => cost(s._work))
     medians.ci_cost = median(costs)
     ranges.ci_cost = [Math.min(...costs), Math.max(...costs)]
+    // Actual bill: every machine's wall time, setup included.
+    const billed = samples.map((s) => cost(s._walls.reduce((total, wall) => total + wall, 0)))
+    medians.ci_cost_billed = median(billed)
+    ranges.ci_cost_billed = [Math.min(...billed), Math.max(...billed)]
   }
   return { medians, ranges, jobTimes }
 }
@@ -124,7 +133,10 @@ function main() {
     sample_count: samples.length,
   }
   writeFileSync(cfciPath, `${JSON.stringify(next, null, 2)}\n`)
-  console.log(`samples ${samples.length}, ci_job ${medians.ci_job.toFixed(3)} s, cost $${medians.ci_cost.toFixed(4)} (8 machines)`)
+  console.log(
+    `samples ${samples.length}, ci_job ${medians.ci_job.toFixed(3)} s, cost $${medians.ci_cost.toFixed(4)} comparable,` +
+      ` $${medians.ci_cost_billed.toFixed(4)} billed (8 machines)`,
+  )
   console.log("job wall times:", jobTimes.map((t) => t.toFixed(3)).join(", "))
   console.log("updated", cfciPath)
 }
