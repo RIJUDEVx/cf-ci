@@ -29,6 +29,12 @@ const finite = (value) => (typeof value === "number" && Number.isFinite(value) ?
 export function deriveCostFields(runner) {
   const price = finite(runner?.price_per_minute)
   const medians = runner?.medians ?? {}
+  // A fanned-out run prices every machine it started; never overwrite that with a one-machine estimate.
+  const explicit = finite(medians.ci_cost)
+  if (explicit !== undefined) {
+    const range = runner?.ranges?.ci_cost
+    return { medians: { ci_cost: explicit }, ranges: Array.isArray(range) ? { ci_cost: range } : {} }
+  }
   const jobSeconds = finite(medians.ci_job)
   const seconds = jobSeconds ?? finite(medians.redis_build)
   if (price === undefined || seconds === undefined) return { medians: {}, ranges: {} }

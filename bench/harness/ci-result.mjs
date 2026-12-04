@@ -1,11 +1,11 @@
 #!/usr/bin/env node
 /**
- * Folds the BENCH_CI lines from a `bench-ci` run into the cf-ci runner record.
+ * Folds a `bench-ci` run into the cf-ci runner record.
  *
- * The three workloads that make up runnersbench's CI job run in parallel on separate 4-vCPU
- * containers (cf-ci's horizontal scaling). Each job uses upstream's BENCH_ONLY selector, so the
- * vendored suite is unchanged. The CI job time is the slowest of the three measured workloads in
- * a sample — the parallel equivalent of runnersbench's sum of the same three sequential workloads.
+ * Each sample starts eight 4-vCPU jobs: one Redis build, two lint shards, two typecheck shards and
+ * three Zod shards. Workloads use adapters that import the untouched vendored run.py. A sharded
+ * workload's time is the slowest shard; the CI job is the slowest of Redis, lint and Zod (the
+ * parallel equivalent of runnersbench's sum). Cost prices all eight machines, not just one.
  *
  * Usage: node bench/harness/ci-result.mjs <log-file> [cf-ci.json]
  */
@@ -26,18 +26,26 @@ const KEY = {
   posthog_lint: "posthog_lint",
   zod_test: "zod_test",
 }
-
 const SOURCE = {
   redis: "compile_redis",
-  lint: "posthog_lint",
   compile_redis: "compile_redis",
-  posthog_lint: "posthog_lint",
-  zod_test: "zod_test",
 }
+const EXPECTED = { redis: 1, lint: 2, typecheck: 2, zod: 3 }
+const JOB_KEYS = ["redis_build", "posthog_lint", "zod_test"]
 
+/** Requires every expected job line; a missing shard makes the sample incomplete, not a fast one. */
 export function collectCi(log) {
   const samples = new Map()
-  const shards = new Map()
+  const ensure = (sample) => {
+    if (!samples.has(sample)) samples.set(sample, { metrics: {}, counts: {}, walls: [] })
+    return samples.get(sample)
+  }
+  const add = (sample, source, metric, seconds, wall) => {
+    const s = ensure(sample)
+    s.counts[source] = (s.counts[source] ?? 0) + 1
+    if (typeof s.metrics[metric] !== "number" || seconds > s.metrics[metric]) s.metrics[metric] = seconds
+    if (typeof wall === "number" && Number.isFinite(wall)) s.walls.push(wall)
+  }
   for (const line of log.split("\n")) {
     const job = line.match(/bench-ci\/(ci-[\w-]+)\//)?.[1]
     const sample = job?.match(/-(\d+)$/)?.[1]
@@ -45,43 +53,36 @@ export function collectCi(log) {
     if (job.startsWith("ci-lint-") || job.startsWith("ci-type-")) {
       const payload = line.match(/BENCH_PH (\{.*\})/)
       if (!payload) continue
-      const { mode, seconds } = JSON.parse(payload[1])
-      if (typeof seconds !== "number" || !Number.isFinite(seconds)) continue
-      const key = `posthog:${mode}:${sample}`
-      if (!shards.has(key)) shards.set(key, [])
-      shards.get(key).push(seconds)
+      const r = JSON.parse(payload[1])
+      if (typeof r.seconds !== "number" || !Number.isFinite(r.seconds)) continue
+      add(sample, r.mode, KEY[r.mode], r.seconds, r.wall_seconds)
       continue
     }
     if (job.startsWith("ci-zod-")) {
       const payload = line.match(/BENCH_ZOD (\{.*\})/)
       if (!payload) continue
-      const { seconds } = JSON.parse(payload[1])
-      if (typeof seconds !== "number" || !Number.isFinite(seconds)) continue
-      if (!shards.has(sample)) shards.set(sample, [])
-      shards.get(sample).push(seconds)
+      const r = JSON.parse(payload[1])
+      if (typeof r.seconds !== "number" || !Number.isFinite(r.seconds)) continue
+      add(sample, "zod", "zod_test", r.seconds, r.wall_seconds)
       continue
     }
     const payload = line.match(/BENCH_CI (\{.*\})/)
     if (!payload) continue
     const workload = job.match(/^ci-([\w]+)-\d+$/)?.[1]
-    const key = KEY[workload]
-    if (key === undefined) continue
-    const { benchmarks = {} } = JSON.parse(payload[1])
-    const seconds = benchmarks[SOURCE[workload]]?.seconds ?? benchmarks[key]?.seconds ?? benchmarks[workload]?.seconds
+    if (workload === undefined || SOURCE[workload] === undefined) continue
+    const r = JSON.parse(payload[1])
+    const { benchmarks = {} } = r
+    const seconds = benchmarks[SOURCE[workload]]?.seconds ?? benchmarks[KEY[workload]]?.seconds
     if (typeof seconds !== "number" || !Number.isFinite(seconds)) continue
-    if (!samples.has(sample)) samples.set(sample, {})
-    samples.get(sample)[key] = seconds
+    const wall = typeof r.wall_seconds === "number" ? r.wall_seconds
+      : r.finished_at !== undefined && r.started_at !== undefined
+        ? (Date.parse(r.finished_at) - Date.parse(r.started_at)) / 1000 : undefined
+    add(sample, "redis", "redis_build", seconds, wall)
   }
-  // Shards run simultaneously on separate machines; the suite is as slow as its slowest shard.
-  for (const [key, values] of shards) {
-    const metric = key.startsWith("posthog:") ? KEY[key.split(":")[1]] : "zod_test"
-    const sample = key.startsWith("posthog:") ? key.split(":")[2] : key
-    if (metric === undefined) continue
-    if (!samples.has(sample)) samples.set(sample, {})
-    samples.get(sample)[metric] = Math.max(...values)
-  }
-  const required = [...new Set(Object.values(KEY))]
-  return [...samples.values()].filter((s) => required.every((key) => typeof s[key] === "number"))
+  const complete = [...samples.entries()].filter(([, s]) =>
+    Object.entries(EXPECTED).every(([source, count]) => s.counts[source] === count) && s.walls.length === 8,
+  )
+  return complete.map(([, s]) => ({ ...s.metrics, _walls: s.walls }))
 }
 
 export function summarize(samples, pricePerMinute) {
@@ -93,13 +94,15 @@ export function summarize(samples, pricePerMinute) {
     medians[key] = median(values)
     ranges[key] = [Math.min(...values), Math.max(...values)]
   }
-  const jobTimes = samples.map((s) => Math.max(...keys.map((k) => s[k])))
+  const jobTimes = samples.map((s) => Math.max(...JOB_KEYS.map((k) => s[k])))
   medians.ci_job = median(jobTimes)
   ranges.ci_job = [Math.min(...jobTimes), Math.max(...jobTimes)]
   if (typeof pricePerMinute === "number" && Number.isFinite(pricePerMinute)) {
     const cost = (seconds) => (pricePerMinute * Math.ceil(seconds)) / 60
-    medians.ci_cost = cost(medians.ci_job)
-    ranges.ci_cost = ranges.ci_job.map(cost)
+    // Eight machines were billed, so price their summed wall time, not the slowest one's.
+    const costs = samples.map((s) => cost(s._walls.reduce((total, wall) => total + wall, 0)))
+    medians.ci_cost = median(costs)
+    ranges.ci_cost = [Math.min(...costs), Math.max(...costs)]
   }
   return { medians, ranges, jobTimes }
 }
@@ -111,7 +114,7 @@ function main() {
     process.exit(1)
   }
   const samples = collectCi(readFileSync(logPath, "utf8"))
-  if (samples.length === 0) throw new Error("no complete BENCH_CI samples found in " + logPath)
+  if (samples.length === 0) throw new Error("no complete 8-job BENCH_CI samples found in " + logPath)
   const cfci = JSON.parse(readFileSync(cfciPath, "utf8"))
   const { medians, ranges, jobTimes } = summarize(samples, cfci.price_per_minute)
   const next = {
@@ -121,7 +124,7 @@ function main() {
     sample_count: samples.length,
   }
   writeFileSync(cfciPath, `${JSON.stringify(next, null, 2)}\n`)
-  console.log(`samples ${samples.length}, ci_job ${medians.ci_job.toFixed(3)} s, cost $${medians.ci_cost.toFixed(4)}`)
+  console.log(`samples ${samples.length}, ci_job ${medians.ci_job.toFixed(3)} s, cost $${medians.ci_cost.toFixed(4)} (8 machines)`)
   console.log("job wall times:", jobTimes.map((t) => t.toFixed(3)).join(", "))
   console.log("updated", cfciPath)
 }

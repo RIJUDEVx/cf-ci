@@ -12,7 +12,8 @@ slowly takes less work instead of idling the others (`packages/server/src/queue.
 There is a deliberate install-wide cap (`maxMachines`, default 40). Jobs past the cap join one
 queue rather than retrying: manual runs and `urgent` pull requests first, then the longest wait;
 a small job breaks a tie and a large job waiting 30 s keeps the next slot
-(`packages/server/src/hub.ts:342-424,393-404,2113-2138`). Both schemes are configurable per install.
+(`packages/server/src/hub.ts:342-424,393-404,2113-2138`). The machine cap is configurable per install; the ordering rules and priority are currently
+fixed in code (`packages/server/src/hub.ts:393-404`, `packages/server/src/run.ts:113-117`).
 
 Still open: adaptive shard counts (a frozen-plan change) and a hedged second machine when the first
 has not claimed after 2 s (`bench/speed.md:38`).

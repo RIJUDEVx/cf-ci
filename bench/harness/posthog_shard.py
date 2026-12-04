@@ -25,17 +25,36 @@ rb = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(rb)
 
 
-def shard_paths(src, index, count):
-    """Directories split to the second level for balance. Never pass individual files: tools must
-    still honour the repo's own config and excludes (ruff on uv.lock would report 100k errors)."""
+PY_EXT = {".py", ".pyi"}
+JS_EXT = {".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue"}
+
+def shard_entries(src, extensions):
+    """Every source path the tools would see under `ruff check .` / `oxlint --quiet`.
+
+    Subdirectories are split out for balance, but files directly inside a parent directory and
+    at the repository root must be listed too, or the union of shards checks less than upstream.
+    Non-source files (uv.lock, configs) are filtered by extension so tool config still applies.
+    """
     entries = []
     for name in sorted(os.listdir(src)):
         path = os.path.join(src, name)
         if not os.path.isdir(path):
+            if Path(name).suffix in extensions:
+                entries.append(name)
             continue
         subs = sorted(s for s in os.listdir(path) if os.path.isdir(os.path.join(path, s)) and not s.startswith("."))
-        entries.extend(os.path.join(name, s) for s in subs) if subs else entries.append(name)
-    return [entry for i, entry in enumerate(sorted(set(entries))) if i % count == index - 1]
+        files = sorted(f for f in os.listdir(path) if os.path.isfile(os.path.join(path, f)) and Path(f).suffix in extensions)
+        if subs:
+            entries.extend(os.path.join(name, s) for s in subs)
+            entries.extend(os.path.join(name, f) for f in files)
+        else:
+            entries.append(name)
+    return sorted(set(entries))
+
+
+def shard_paths(src, index, count, extensions):
+    entries = shard_entries(src, extensions)
+    return [entry for i, entry in enumerate(entries) if i % count == index - 1]
 
 
 def run_lint(workdir, index, count):
@@ -49,11 +68,11 @@ def run_lint(workdir, index, count):
         ])
         ruff, oxlint = os.path.join(tools, "ruff"), os.path.join(tools, f"oxlint-{target}")
         setup = time.monotonic() - start
-        paths = shard_paths(src, index, count)
+        py_paths = shard_paths(src, index, count, PY_EXT)
         steps = {
-            "ruff_check": [ruff, "check", "--no-cache", *paths],
-            "ruff_format": [ruff, "format", "--check", "--no-cache", *paths],
-            "oxlint": [oxlint, "--quiet", *paths],
+            "ruff_check": [ruff, "check", "--no-cache", *py_paths],
+            "ruff_format": [ruff, "format", "--check", "--no-cache", *py_paths],
+            "oxlint": [oxlint, "--quiet", *shard_paths(src, index, count, JS_EXT)],
         }
         timings = {}
         for name, cmd in steps.items():
@@ -80,7 +99,7 @@ def run_typecheck(workdir, index, count):
         setup = time.monotonic() - start
         start = time.monotonic()
         rb.sh([os.path.join(tools, "ty"), "check", "--no-progress", "--output-format", "concise", "--exit-zero",
-               "--python", env, "--python-platform", "linux", *shard_paths(src, index, count)], cwd=src)
+               "--python", env, "--python-platform", "linux", *shard_paths(src, index, count, PY_EXT)], cwd=src)
         seconds = time.monotonic() - start
     finally:
         shutil.rmtree(root, ignore_errors=True)
@@ -102,8 +121,10 @@ def main():
     if index > count:
         parser.error("shard index cannot exceed total")
     os.makedirs(args.workdir, exist_ok=True)
+    started = time.monotonic()
     result = (run_lint if args.mode == "lint" else run_typecheck)(args.workdir, index, count)
     result["mode"] = args.mode
+    result["wall_seconds"] = time.monotonic() - started
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, "w") as f:
         json.dump(result, f, indent=2)

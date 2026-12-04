@@ -13,5 +13,7 @@ A workspace (`from: otherJob.workspace`) is the third form: the consumer starts 
 finished files and skips checkout — an archive below 2 GiB, a machine snapshot above it
 (`docs/pipelines.md`).
 
-First use of a large OCI image cost 10.7–18.3 s; a warm pull-through is ~0 s (`bench/speed.md:52`).
-Baking the unpacked rootfs into a snapshot keyed by digest is still to be done.
+An `oci-image` base is added for each image (`packages/server/src/run.ts:176-181`) and the image
+reference is folded into `baseIdentity` (`run.ts:717-718`), so the prepared rootfs is snapshotted
+and reused like any other base (`packages/server/src/hub.ts:1932-1939`). First use of a large image
+cost 10.7–18.3 s; a warm pull-through is ~0 s (`bench/speed.md:52`).

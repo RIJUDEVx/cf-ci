@@ -495,10 +495,11 @@ const root = (env: Env) => {
         const repo = Option.isSome(repository) ? repository.value : "all repositories"
         yield* Console.log(`## Right-size ${repo}`)
         yield* Console.log("")
-        yield* Console.log("| Job | Now | Suggested | Why | p95 CPU | p95 memory |")
-        yield* Console.log("| --- | --- | --- | --- | --- | --- |")
+        yield* Console.log("| Job | Now | Suggested | Why | p95 CPU | p95 memory | Cost |")
+        yield* Console.log("| --- | --- | --- | --- | --- | --- | --- |")
         for (const [job, advice] of changes) {
-          yield* Console.log(`| ${job} | ${advice.current} | ${advice.recommended} | ${plainText(advice.reason)} | ${advice.p95CpuPct.toFixed(0)}% | ${advice.p95MemPct.toFixed(0)}% |`)
+          const cost = (report.cost.byJob[job] ?? 0).toFixed(4)
+          yield* Console.log(`| ${job} | ${advice.current} | ${advice.recommended} | ${plainText(advice.reason)} | ${advice.p95CpuPct.toFixed(0)}% | ${advice.p95MemPct.toFixed(0)}% | $${cost} |`)
         }
         yield* Console.log("")
         yield* Console.log("Apply by editing each job's `machine: { cpu, memoryMiB, diskMiB }`, then open a PR.")

@@ -8,4 +8,5 @@ file and reads it once at admission to weight the next split
 A test that fails and later passes on the same commit is marked flaky. A failed job whose failed
 tests are all known flaky is retried once on another machine after at most 2 s; a split retries
 only the files that held a failing test (`packages/run/src/step.ts:554-572`). Timings and flaky
-state are kept in D1 and aged with the job metrics.
+state are kept in the repository Hub's Durable Object SQLite and aged with the job metrics
+(`packages/server/src/hub.ts:500-502,1991-2029`).

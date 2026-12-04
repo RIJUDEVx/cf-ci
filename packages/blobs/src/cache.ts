@@ -296,8 +296,9 @@ export const lookup = async (bucket: Bucket, query: CacheLookup): Promise<CacheH
     }
   }
   if (candidates.length === 0) return null
+  // Scope order comes first: a trusted entry from main must win over a newer members entry.
   candidates.sort((a, b) =>
-    b.uploadedAt - a.uploadedAt || a.scopeIndex - b.scopeIndex || (a.object < b.object ? -1 : a.object > b.object ? 1 : 0),
+    a.scopeIndex - b.scopeIndex || b.uploadedAt - a.uploadedAt || (a.object < b.object ? -1 : a.object > b.object ? 1 : 0),
   )
   for (const winner of candidates) {
     const key = decodeKey(winner.object.slice(cachePrefix(query.repo, query.scopes[winner.scopeIndex] ?? "", query.name).length))

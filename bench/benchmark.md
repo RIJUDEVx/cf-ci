@@ -79,33 +79,35 @@ node bench/harness/page.mjs --source runnersbench-data.json
 ## Horizontal scaling (`bench-ci`)
 
 Cloudflare Containers cap a single container at 4 vCPUs, but cf-ci runs many containers through
-one Durable Object. `bench-ci` uses that: each sample starts **eight** 4-vCPU jobs — Redis build
-selected with upstream's own `BENCH_ONLY` variable, two Zod shards x three, two PostHog lint
-shards and two typecheck shards. Samples are chained with `needs`, so eight jobs run at once
-rather than twenty-four and the host is not oversubscribed. The CI job finishes when the slowest
-job finishes, not after the sum of the workloads.
+one Durable Object. `bench-ci` uses that: each sample starts **eight** 4-vCPU jobs — one Redis
+build selected with upstream's own `BENCH_ONLY` variable, three Zod shards, two PostHog lint shards
+and two typecheck shards. Samples are chained with `needs`, so eight jobs run at once rather than
+twenty-four. The CI job finishes when the slowest of Redis, lint and Zod finishes, not after their
+sum.
 
 Sharding is done by cf-ci harness adapters — [`zod_shard.py`](harness/zod_shard.py) and
 [`posthog_shard.py`](harness/posthog_shard.py). They import the byte-identical vendored `run.py`,
-reuse its setup and pinned tools, and give each container a subset (Vitest shards for Zod,
-directory shards for ruff/oxlint/ty). Upstream is not edited. `ci-result.mjs` folds each set of
-shards into one workload time (the slowest shard), then takes the slowest of Redis, lint and Zod
-as the sample's CI job. Setup is excluded exactly as in the vendored suite.
+reuse its setup and pinned tools, and give each container a subset: Vitest shards for Zod, and
+per-extension directory/file shards for ruff/oxlint/ty. The union of shards covers the same source
+files as upstream (`test_posthog_shard.py` asserts this); a passing sample must contain exactly
+1 + 3 + 2 + 2 job records. Upstream is not edited. `ci-result.mjs` folds each set of shards into
+one workload time (the slowest shard) and rejects incomplete samples.
 
 ## Results
 
 Current medians are in [`cf-ci.json`](cf-ci.json) and on the page, measured at round `r0` on
-2026-12-04. The sharded CI job is **51.52 s, 1st of 23** in the 4-vCPU x64 cohort (the field's
-fifth-best is 64.57 s). The same run brought PostHog lint to 8.17 s (13th, from 10.5 s / 18th) and
-typecheck to 34.86 s (15th, from 47.98 s / 20th). Per-sample CI job times were 54.37, 48.54 and
-51.52 s; the slowest Zod shard was 41.29 s. Redis varied more than in the previous run (51.52 s
-vs 44.31 s), which is why the CI job median moved up despite the lint/typecheck gains.
+2026-12-04. The fanned-out CI job is **64.03 s, 1st of 23**. Per-sample CI job times were 57.06,
+73.76 and 64.03 s; Zod 64.03 s, PostHog lint 10.64 s and typecheck 37.93 s.
 
-**Caveat:** other runners execute the workloads sequentially on one machine, while cf-ci fans
-them out and shards each suite across containers. This is not strictly apples-to-apples; the
-number reflects cf-ci's intended horizontal-scaling design, not a faster 4-vCPU CPU. Splitting a
-typecheck by directory can also miss cross-directory diagnostics. The sequential suite remains
-the comparable measurement (`130.54 s` CI job before tuning).
+**Cost is priced across all eight machines**, not the slowest one: `$0.006684 × Σ ceil(wall seconds
+of the 8 jobs) / 60 = $0.0673`. That is 23rd of 23, and deliberately so — reporting one machine's
+time would have understated the run by about 8×. `page.mjs` preserves this explicit cost instead
+of re-deriving it from the CI job time.
+
+**Caveat:** other runners execute the workloads sequentially on one machine, while cf-ci fans them
+out and shards each suite across containers, so the time and cost rows are not strictly
+apples-to-apples. Directory sharding can miss cross-directory diagnostics. The sequential suite
+remains the comparable measurement (`130.54 s` CI job before tuning).
 
 | Metric | cf-ci (2026-12-03) | Field median | GitHub |
 | --- | --- | --- | --- |

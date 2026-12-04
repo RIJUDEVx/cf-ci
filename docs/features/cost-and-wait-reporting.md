@@ -6,6 +6,6 @@ prints all of it in the terminal (`packages/cli/src/cli.ts:464-482`), and the co
 page shows the same.
 
 `cf-ci resize --repository ...` turns the advice into a PR-ready table with current and suggested
-sizes, the reason, p95 CPU/memory and sampled cost. It does not open the PR: the GitHub client has
+sizes, the reason, p95 CPU/memory and the sampled cost of each job. It does not open the PR: the GitHub client has
 no file-write method yet. Job cost is estimated from CPU, memory and disk at the full rate
 (`packages/server/src/run.ts:66-75`); an idle CPU costs less in practice.

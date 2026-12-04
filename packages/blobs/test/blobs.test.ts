@@ -156,6 +156,14 @@ describe("cache", () => {
     expect(hit?.key).toBe("aaa")
   })
 
+  it("restore prefers the first granted scope over a newer later scope", async () => {
+    const bucket = new FakeBucket()
+    await bucket.seed("cache/o/r/a/n/older", "o", { sha256: await sha256Hex("o"), uploadedAt: "1000" })
+    await bucket.seed("cache/o/r/b/n/newer", "n", { sha256: await sha256Hex("n"), uploadedAt: "9999" })
+    const hit = await lookup(bucket, { repo: "o/r", scopes: ["a", "b"], name: "n", key: "miss", restore: [""] })
+    expect(hit?.object).toBe("cache/o/r/a/n/older")
+  })
+
   it("exact hit beats any restore, in scope order", async () => {
     const bucket = new FakeBucket()
     await bucket.seed("cache/o/r/b/n/restored", "r", { sha256: await sha256Hex("r"), uploadedAt: "9999" })

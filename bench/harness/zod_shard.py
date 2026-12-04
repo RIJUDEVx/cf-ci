@@ -96,7 +96,9 @@ def main():
     if not re.fullmatch(r"[1-9]\d*/(?:[1-9]\d*)", args.shard):
         parser.error("--shard must look like 1/3")
     os.makedirs(args.workdir, exist_ok=True)
+    started = time.monotonic()
     result = run_shard(args.workdir, args.shard)
+    result["wall_seconds"] = time.monotonic() - started
     os.makedirs(os.path.dirname(os.path.abspath(args.output)), exist_ok=True)
     with open(args.output, "w") as f:
         json.dump(result, f, indent=2)

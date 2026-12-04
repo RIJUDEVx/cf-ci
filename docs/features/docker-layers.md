@@ -2,7 +2,7 @@
 
 A job with `nestedContainers: true` and a disk over `/var/lib/docker` keeps its layer cache between
 runs. The cold build downloads the disk; the cached build edits one source file and rebuilds on a
-fresh machine (`bench/harness/pipeline.ts:137-175`).
+fresh machine (`bench/harness/pipeline.ts:187-226`).
 
 Because the newest disk generation is baked into the start snapshot, a cached Docker job typically
 reaches its first step in about 1 s rather than 13 s (`docs/features/disk-generations.md`).

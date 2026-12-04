@@ -10,6 +10,10 @@ tests split across containers, and enough telemetry to see why a job waited.
 - [Warm starts](warm-starts.md) — base snapshots and the toolchain disk.
 - [Checkout packs](checkout-packs.md) — depth-1 pack made while the machine boots.
 - [Held jobs and shell](held-shell.md) — keeping a failed machine for inspection.
+- [Workspaces](workspaces.md) — handing a finished workspace to the next job without checkout.
+- [Services and artifacts](services-and-artifacts.md) — sidecar images and named outputs.
+- [Triggers and schedules](triggers-and-schedules.md) — what starts a run, including early starts.
+- [Audit and job identity](audit-and-identity.md) — OIDC tokens, audit log and notifications.
 
 ## Reuse and warm state
 

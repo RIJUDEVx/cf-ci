@@ -123,12 +123,12 @@ export const benchCi = Pipeline.make(
             },
             job.tool === "run"
               ? Step.sh`BENCH_ONLY="${job.workload}" RUNNER_SPEC="${SPEC}" bash bench/harness/run.sh --output /tmp/ci.json
-node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/ci.json", "utf8")); console.log("BENCH_CI " + JSON.stringify({ benchmarks: r.benchmarks }))'`
+node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/ci.json", "utf8")); console.log("BENCH_CI " + JSON.stringify({ benchmarks: r.benchmarks, wall_seconds: (Date.parse(r.finished_at) - Date.parse(r.started_at)) / 1000 }))'`
               : job.tool === "zod"
                 ? Step.sh`RUNNER_SPEC="${SPEC}" python3 bench/harness/zod_shard.py --shard "${job.shard}" --output /tmp/zod.json
-node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/zod.json", "utf8")); console.log("BENCH_ZOD " + JSON.stringify({ shard: r.shard, seconds: r.seconds, tests: r.tests }))'`
+node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/zod.json", "utf8")); console.log("BENCH_ZOD " + JSON.stringify({ shard: r.shard, seconds: r.seconds, tests: r.tests, wall_seconds: r.wall_seconds }))'`
                 : Step.sh`RUNNER_SPEC="${SPEC}" python3 bench/harness/posthog_shard.py --mode "${job.mode}" --shard "${job.shard}" --output /tmp/ph.json
-node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/ph.json", "utf8")); console.log("BENCH_PH " + JSON.stringify({ mode: r.mode, seconds: r.seconds }))'`,
+node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/ph.json", "utf8")); console.log("BENCH_PH " + JSON.stringify({ mode: r.mode, seconds: r.seconds, wall_seconds: r.wall_seconds }))'`,
           ),
         )
       }
