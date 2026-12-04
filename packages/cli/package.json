@@ -1,1 +1,18 @@
-{ "name": "@cf-ci/cli", "version": "0.0.0", "private": true, "type": "module", "bin": { "cf-ci": "./src/bin.ts" }, "exports": { ".": "./src/index.ts" }, "dependencies": { "effect": "catalog:", "@effect/platform-node": "catalog:", "@cf-ci/api": "workspace:*" } }
+{
+  "name": "@cf-ci/cli",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "cf-ci": "./src/bin.ts"
+  },
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "effect": "catalog:",
+    "@effect/platform-node": "catalog:",
+    "@cf-ci/api": "workspace:*",
+    "@cf-ci/vault": "workspace:*"
+  }
+}

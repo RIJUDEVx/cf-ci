@@ -12,7 +12,8 @@ import type { Json } from "effect/Schema"
  *   `${id}#argv/<i>`       element i of an Exec `argv`
  *   `${id}#args/<i>`       element i of a Shell `args`
  *   `${id}#path`           an ArtifactPut `path`
- *   `${id}#from`           an ArtifactGet `from`
+ *   `${id}#from`           (unused: an ArtifactGet `from` is resolved by the control plane into the
+ *                          claim's `artifacts` map, never into values, so a sandbox cannot forge it)
  *   `${id}#markdown`       a Summary `markdown`
  *   `${id}#input/<name>`   a Program `input` field
  *

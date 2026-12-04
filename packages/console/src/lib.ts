@@ -11,7 +11,7 @@ function safeDecode(text) {
   try { return decodeURIComponent(text); } catch (error) { return text; }
 }
 
-// #/run/<id>?job=&key=&step=&line=   #/caches?repository=   #/runs?repository=
+// #/run/<id>?job=&key=&step=&line=   #/caches?repository=   #/runs?repository=   #/dispatch   #/schedules?repository=   #/stats?repository=   #/audit?repository=&action=
 function parseRoute(hash) {
   const raw = String(hash || "").replace(/^#/, "");
   const cut = raw.indexOf("?");
@@ -22,18 +22,32 @@ function parseRoute(hash) {
   if (parts[0] === "run" && parts[1]) {
     return { view: "run", id: parts[1], job: get("job"), key: get("key"), step: get("step"), line: get("line") };
   }
+  if (parts[0] === "dispatch") return { view: "dispatch" };
+  if (parts[0] === "schedules") return { view: "schedules", repository: get("repository") };
   if (parts[0] === "caches") return { view: "caches", repository: get("repository") };
+  if (parts[0] === "stats") return { view: "stats", repository: get("repository") };
+  if (parts[0] === "audit") return { view: "audit", repository: get("repository"), action: get("action") };
   return { view: "runs", repository: get("repository") };
 }
 
 function routeHash(route) {
+  if (route.view === "dispatch") return "#/dispatch";
   if (route.view === "run") {
     const params = new URLSearchParams();
     for (const name of ["job", "key", "step", "line"]) if (route[name]) params.set(name, route[name]);
     const query = params.toString();
     return "#/run/" + encodeURIComponent(route.id) + (query ? "?" + query : "");
   }
+  if (route.view === "audit") {
+    const params = new URLSearchParams();
+    if (route.repository) params.set("repository", route.repository);
+    if (route.action) params.set("action", route.action);
+    const query = params.toString();
+    return "#/audit" + (query ? "?" + query : "");
+  }
   const query = route.repository ? "?repository=" + encodeURIComponent(route.repository) : "";
+  if (route.view === "schedules") return "#/schedules" + query;
+  if (route.view === "stats") return "#/stats" + query;
   return route.view === "caches" ? "#/caches" + query : "#/runs" + query;
 }
 
@@ -183,5 +197,12 @@ function formatBytes(bytes) {
 
 function percent(part, whole) {
   return whole > 0 ? Math.round((100 * part) / whole) + "%" : "no data";
+}
+
+function formatUsd(usd) {
+  if (typeof usd !== "number" || !isFinite(usd) || usd < 0) return "";
+  if (usd === 0) return "$0.00";
+  if (usd < 0.01) return "$" + usd.toFixed(4);
+  return "$" + usd.toFixed(2);
 }
 `

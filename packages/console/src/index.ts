@@ -9,8 +9,8 @@ export const consoleScript = libScript + "\n" + appScript
  * Hashes for a strict CSP. They cover the exact text between the tags below. A test recomputes them, so editing
  * the script or style without updating these fails the suite instead of silently blocking the page in production.
  */
-export const consoleScriptSha256 = "daQrm5wACV57vUckMxPnoEhI3falqK4BiDg9VOjv0WE="
-export const consoleStyleSha256 = "agpbr4FuU25IX2jRea2bA828roiPp+xOpfm5pKB3YGU="
+export const consoleScriptSha256 = "/ntkfYfrNhbKe+Z1k+bwr6HBC9ZXiAO/+/PNTm4JQnA="
+export const consoleStyleSha256 = "wtoU1ldTKamNhD9LCgVxfkv2nu5RFIngVB5jM/BBoFo="
 
 /** Content-Security-Policy header value for the page. No inline attributes, no eval, no third-party origins. */
 export const consoleCsp =
@@ -30,7 +30,7 @@ export const consoleHtml = `<!doctype html>
 <body>
 <header class="top">
 <a class="brand" href="#/runs">cf-ci</a>
-<nav aria-label="Main"><a href="#/runs" data-view="runs">Runs</a><a href="#/caches" data-view="caches">Caches</a></nav>
+<nav aria-label="Main"><a href="#/runs" data-view="runs">Runs</a><a href="#/dispatch" data-view="dispatch">Run</a><a href="#/schedules" data-view="schedules">Schedules</a><a href="#/caches" data-view="caches">Caches</a><a href="#/stats" data-view="stats">Stats</a><a href="#/audit" data-view="audit">Audit</a></nav>
 <button id="signout" type="button" hidden>Sign out</button>
 </header>
 <main id="main" tabindex="-1"></main>

@@ -1,6 +1,7 @@
 import * as Effect from "effect/Effect"
 import type * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
+import { isOwnDeployment } from "./deployments.ts"
 import { verifyWebhook, type WebhookSignatureInvalid, type WebhookSignatureMissing } from "./webhook.ts"
 
 export class DeliveryInvalid extends Schema.TaggedError<DeliveryInvalid>()("DeliveryInvalid", { reason: Schema.String }) {}
@@ -28,6 +29,7 @@ const PullRequestPayload = Schema.Struct({
   repository: RepoRef,
   sender: Actor,
   installation: Schema.optionalKey(Installation),
+  before: Schema.optionalKey(Schema.String),
 })
 
 const PushPayload = Schema.Struct({
@@ -45,6 +47,7 @@ const CheckRunPayload = Schema.Struct({
   check_run: Schema.Struct({
     head_sha: Schema.String,
     name: Schema.String,
+    external_id: Schema.optionalKey(Schema.NullOr(Schema.String)),
     check_suite: Schema.Struct({ head_branch: Schema.NullOr(Schema.String) }),
     pull_requests: Schema.Array(PullRequestRef),
   }),
@@ -72,6 +75,19 @@ const InstallationPayload = Schema.Struct({
   sender: Actor,
 })
 
+const MergeGroupPayload = Schema.Struct({
+  action: Schema.String,
+  merge_group: Schema.Struct({
+    head_sha: Schema.String,
+    head_ref: Schema.String,
+    base_sha: Schema.String,
+    base_ref: Schema.String,
+  }),
+  repository: RepoRef,
+  sender: Actor,
+  installation: Schema.optionalKey(Installation),
+})
+
 const DeploymentPayload = Schema.Struct({
   deployment: Schema.Struct({
     id: Schema.Number,
@@ -95,9 +111,18 @@ export interface PullRequestInfo {
   /** null when the head repository was deleted. Such a PR is always a fork. */
   readonly headRepo: { readonly id: number; readonly fullName: string | undefined } | null
   readonly baseRef: string
+  readonly headRef: string
 }
 
-export type DeliveryKind = "pull_request" | "push" | "check_run" | "check_suite" | "installation" | "deployment"
+/** GitHub Merge Queue facts for a `merge_group` event. */
+export interface MergeGroupInfo {
+  readonly headSha: string
+  readonly headRef: string
+  readonly baseSha: string
+  readonly baseRef: string
+}
+
+export type DeliveryKind = "pull_request" | "push" | "check_run" | "check_suite" | "installation" | "deployment" | "merge_group"
 
 export interface DeliveryEvent {
   readonly _tag: "Event"
@@ -118,6 +143,14 @@ export interface DeliveryEvent {
   /** True when the code comes from another repository, or its head repository is gone. */
   readonly fork: boolean
   readonly deployment: { readonly id: number; readonly environment: string; readonly payload: unknown } | undefined
+  /** Set for `check_run` `requested_action` events: which button was pressed. */
+  readonly requestedAction: { readonly identifier: string } | undefined
+  /** Set for `merge_group` events only: the merge queue entry's head/base. Never set for other kinds. */
+  readonly mergeGroup?: MergeGroupInfo | undefined
+  /** Set for `check_run` events: the id we gave the check. Any App may set one: it names, it proves nothing. */
+  readonly externalId?: string
+  /** The commit the code was at before this event. Set for `push`, and for `pull_request` `synchronize`. */
+  readonly before?: string
 }
 
 export interface DeliveryIgnored {
@@ -129,9 +162,10 @@ export interface DeliveryIgnored {
 
 export type Delivery = DeliveryEvent | DeliveryIgnored
 
-const PR_ACTIONS: ReadonlyArray<string> = ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft", "closed"]
+const PR_ACTIONS: ReadonlyArray<string> = ["opened", "synchronize", "reopened", "ready_for_review", "converted_to_draft", "closed", "edited", "labeled", "unlabeled"]
 const CHECK_RUN_ACTIONS: ReadonlyArray<string> = ["rerequested", "requested_action"]
 const CHECK_SUITE_ACTIONS: ReadonlyArray<string> = ["requested", "rerequested"]
+const MERGE_GROUP_ACTIONS: ReadonlyArray<string> = ["checks_requested", "destroyed"]
 
 /** A PR's code is a fork unless its head repository is the base repository. Unknown on either side counts as fork. */
 const isForkPr = (pr: { readonly head: { readonly repo: { readonly id: number } | null }; readonly base: { readonly repo: { readonly id: number } | null } }): boolean => {
@@ -164,9 +198,12 @@ const normalizePullRequest = (p: typeof PullRequestPayload.Type): DeliveryEvent 
       labels: pr.labels.map((l) => l.name),
       headRepo: pr.head.repo === null ? null : { id: pr.head.repo.id, fullName: pr.head.repo.full_name },
       baseRef: pr.base.ref,
+      headRef: `refs/heads/${pr.head.ref}`,
     },
     fork: isForkPr(pr),
     deployment: undefined,
+    requestedAction: undefined,
+    ...(p.action === "synchronize" && p.before !== undefined ? { before: p.before } : {}),
   }
 }
 
@@ -212,11 +249,13 @@ export const decodeDelivery = (headers: Headers, body: Uint8Array): Effect.Effec
           installationId: p.installation?.id,
           headSha: p.deleted ? undefined : p.after,
           baseSha: p.before,
+          before: p.before,
           ref,
           deleted: p.deleted,
           actor: { login: p.sender.login, id: p.sender.id },
           pullRequest: undefined,
           fork: false,
+          requestedAction: undefined,
           deployment: undefined,
         })
       }
@@ -243,6 +282,8 @@ export const decodeDelivery = (headers: Headers, body: Uint8Array): Effect.Effec
           actor: { login: p.sender.login, id: p.sender.id },
           pullRequest: undefined,
           fork: pullRequestsFork(cr.pull_requests),
+          requestedAction: p.requested_action === undefined ? undefined : { identifier: p.requested_action.identifier },
+          ...(typeof cr.external_id === "string" ? { externalId: cr.external_id } : {}),
           deployment: undefined,
         })
       }
@@ -266,7 +307,32 @@ export const decodeDelivery = (headers: Headers, body: Uint8Array): Effect.Effec
           actor: { login: p.sender.login, id: p.sender.id },
           pullRequest: undefined,
           fork: pullRequestsFork(cs.pull_requests),
+          requestedAction: undefined,
           deployment: undefined,
+        })
+      }
+      case "merge_group": {
+        const action = actionOf(json)
+        if (action === undefined || !MERGE_GROUP_ACTIONS.includes(action)) return ignored(action)
+        const p = yield* Schema.decodeUnknownEffect(MergeGroupPayload)(json)
+        const mg = p.merge_group
+        return withId({
+          _tag: "Event",
+          deliveryId,
+          kind: "merge_group",
+          action: p.action,
+          repository: base(p.repository),
+          installationId: p.installation?.id,
+          headSha: mg.head_sha,
+          baseSha: mg.base_sha,
+          ref: mg.head_ref,
+          deleted: p.action === "destroyed",
+          actor: { login: p.sender.login, id: p.sender.id },
+          pullRequest: undefined,
+          fork: false,
+          deployment: undefined,
+          requestedAction: undefined,
+          mergeGroup: { headSha: mg.head_sha, headRef: mg.head_ref, baseSha: mg.base_sha, baseRef: mg.base_ref },
         })
       }
       case "installation": {
@@ -285,6 +351,7 @@ export const decodeDelivery = (headers: Headers, body: Uint8Array): Effect.Effec
           actor: { login: p.sender.login, id: p.sender.id },
           pullRequest: undefined,
           fork: false,
+          requestedAction: undefined,
           deployment: undefined,
         })
       }
@@ -306,12 +373,42 @@ export const decodeDelivery = (headers: Headers, body: Uint8Array): Effect.Effec
           pullRequest: undefined,
           fork: false,
           deployment: { id: d.id, environment: d.environment, payload: d.payload },
+          requestedAction: undefined,
         })
       }
       default:
         return ignored(actionOf(json))
     }
   })
+
+/** A deployment webhook worth acting on: environment, sha, ref, id, our-or-theirs payload, and who created it. */
+export interface DeploymentTarget {
+  readonly id: number
+  readonly environment: string
+  readonly sha: string | undefined
+  readonly ref: string | undefined
+  readonly payload: unknown
+  readonly creator: { readonly login: string; readonly id: number }
+}
+
+/**
+ * The deployment this event carries, or `undefined` when it is not a
+ * deployment event or it is one of ours (recognised by the `cfci` payload).
+ * Our own deployments' echoes are never triggers: `Trigger.deployment` fires
+ * only for deployments someone else made.
+ */
+export const deploymentTarget = (event: DeliveryEvent): DeploymentTarget | undefined => {
+  if (event.kind !== "deployment" || event.deployment === undefined) return undefined
+  if (isOwnDeployment(event.deployment.payload)) return undefined
+  return {
+    id: event.deployment.id,
+    environment: event.deployment.environment,
+    sha: event.headSha,
+    ref: event.ref,
+    payload: event.deployment.payload,
+    creator: { ...event.actor },
+  }
+}
 
 /** Where the DEFINITION came from. Not who pressed the button. */
 export type Provenance = "protected" | "member" | "fork"

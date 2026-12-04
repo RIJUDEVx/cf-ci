@@ -173,7 +173,9 @@ async function runChildOnce(request: object, limits: Limits): Promise<ChildOutco
     if (parsed !== undefined && parsed["_tag"] === "Result") return { ok: true, value: parsed }
   }
   const how = outcome.code === null ? `signal ${outcome.signal ?? "unknown"}` : `exit ${outcome.code}`
-  const hint = stderrTail.trim().split("\n").at(-1) ?? ""
+  // Node prints the error, then a stack, then its version: the error is the line worth showing.
+  const said = stderrTail.trim().split("\n")
+  const hint = said.find((line) => /^\w*Error\b/.test(line)) ?? said.at(-1) ?? ""
   return { ok: false, problems: [{ file: "ci/index.ts", line: 0, message: `evaluation ended without a result (${how})${hint === "" ? "" : `: ${hint.slice(0, 300)}`}` }] }
 }
 

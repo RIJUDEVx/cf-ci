@@ -19,7 +19,7 @@ import * as Random from "effect/Random"
 import * as Redacted from "effect/Redacted"
 import * as Schema from "effect/Schema"
 import * as NodeServices from "@effect/platform-node/NodeServices"
-import { describe, JobContext, SecretUnavailable } from "@cf-ci/pipeline"
+import { describe, JobContext, OidcUnavailable, SecretUnavailable } from "@cf-ci/pipeline"
 import type { JobContextService, ProgramRecord, Repository } from "@cf-ci/pipeline"
 import { BundleDigest, canonicalJson, decodePlan, Plan, PlanDigest, PlanInvalid } from "@cf-ci/plan"
 
@@ -50,6 +50,23 @@ export interface ProgramRequest {
   readonly step: string
   readonly input: Readonly<Record<string, unknown>>
   readonly secrets: Readonly<Record<string, string>>
+  readonly oidc?: { readonly url: string; readonly token: string }
+  readonly context: {
+    readonly repository: string
+    readonly sha: string
+    readonly attempt: number
+    readonly deploymentId: number | null
+  }
+}
+
+/** A `Job.compute` request: the same lookup as a Program step, without the secrets that step may be given. */
+export interface ComputeRequest {
+  readonly bundleDigest: string
+  readonly planDigest: string
+  readonly commitMillis: number
+  readonly seed: string
+  readonly step: string
+  readonly input: Readonly<Record<string, unknown>>
   readonly context: {
     readonly repository: string
     readonly sha: string
@@ -67,6 +84,8 @@ export interface Host {
   readonly reads: () => ReadonlyArray<string>
   readonly evaluate: (request: EvaluateRequest) => Promise<EvaluateResult>
   readonly program: (request: ProgramRequest, emit: (event: ChildEvent) => void, signal: AbortSignal) => Promise<ProgramResult>
+  /** A Dynamic Worker calls this for `Job.compute`: no sandbox services, no secrets, no network. */
+  readonly compute: (request: ComputeRequest) => Promise<ProgramResult>
 }
 
 // ── Frozen services ──────────────────────────────────────────────────────────
@@ -270,18 +289,59 @@ async function evaluateOnce(repository: Repository, files: Readonly<Record<strin
     Effect.runPromiseExit(describeFrozen(repository, files, request.bundleDigest, request.commitMillis, request.seed)),
   )
   if (Exit.isFailure(exit)) return { ok: false, problems: problemsOf(exit.cause) }
-  return { ok: true, plan: planText(exit.value.plan) }
+  try {
+    return { ok: true, plan: planText(exit.value.plan) }
+  } catch (error) {
+    // A value of the wrong type, which the type checker would have refused. Its path says which job it is in.
+    const text = error instanceof Error ? error.message : String(error)
+    const at = /\["pipelines"\]\[(\d+)\]\["jobs"\]\[(\d+)\](.*)/.exec(text)
+    const job = at === null ? undefined : exit.value.plan.pipelines[Number(at[1])]?.jobs[Number(at[2])]
+    return { ok: false, problems: [{ ...(job?.source ?? { file: "ci/index.ts", line: 0 }), message: job === undefined ? text.slice(0, 500) : `job "${job.id}": ${at?.[3] ?? ""}: ${text.split("\n")[0]}` }] }
+  }
 }
 
-function jobContext(request: ProgramRequest, emit: (event: ChildEvent) => void): JobContextService {
+function jobContext(
+  context: ProgramRequest["context"],
+  emit: (event: ChildEvent) => void,
+  secrets: Readonly<Record<string, string>>,
+  oidc: ProgramRequest["oidc"] | string,
+): JobContextService {
   return {
-    repository: request.context.repository,
-    sha: request.context.sha,
-    attempt: request.context.attempt,
-    deploymentId: request.context.deploymentId === null ? Option.none() : Option.some(request.context.deploymentId),
+    repository: context.repository,
+    sha: context.sha,
+    attempt: context.attempt,
+    deploymentId: context.deploymentId === null ? Option.none() : Option.some(context.deploymentId),
     secret: (name) => {
-      const value = request.secrets[name]
+      const value = secrets[name]
       return value === undefined ? Effect.fail(new SecretUnavailable({ name })) : Effect.succeed(Redacted.make(value))
+    },
+    oidcToken: (audience) => {
+      if (typeof oidc === "string") return Effect.fail(new OidcUnavailable({ reason: oidc }))
+      if (oidc === undefined) return Effect.fail(new OidcUnavailable({ reason: "OIDC tokens are not configured for this job" }))
+      return Effect.tryPromise({
+        try: async () => {
+          const response = await fetch(oidc.url, {
+            method: "POST",
+            headers: {
+              authorization: `Bearer ${oidc.token}`,
+              "content-type": "application/json",
+            },
+            body: JSON.stringify({ audience }),
+          })
+          if (!response.ok) {
+            const detail = await response.text().catch(() => "")
+            throw new OidcUnavailable({
+              reason: detail === "" ? `OIDC token request failed with HTTP ${response.status}` : `OIDC token request failed (${response.status}): ${detail}`,
+            })
+          }
+          const parsed = (await response.json()) as { readonly token?: unknown }
+          if (typeof parsed.token !== "string" || parsed.token === "") {
+            throw new OidcUnavailable({ reason: "OIDC token response did not contain a token" })
+          }
+          return parsed.token
+        },
+        catch: (error) => (error instanceof OidcUnavailable ? error : new OidcUnavailable({ reason: messageOf(error) })),
+      })
     },
     annotate: (annotation) =>
       Effect.sync(() => emit({ _tag: "Annotation", level: annotation.level, file: annotation.file, line: annotation.line, message: annotation.message })),
@@ -312,19 +372,29 @@ async function programStep(
 
   const record: ProgramRecord | undefined = described.value.programs.get(request.step)
   if (record === undefined) return failed("UnknownStep", `the plan has no program step "${request.step}"`)
+  if (record.kind !== "run") return failed("UnknownStep", `"${request.step}" is not a Step.run program`)
   const program = record.execute(request.input).pipe(
     Effect.provide(NodeServices.layer),
     Effect.provide(FetchHttpClient.layer),
-    Effect.provideService(JobContext, jobContext(request, emit)),
+    Effect.provideService(JobContext, jobContext(request.context, emit, request.secrets, request.oidc)),
     Effect.scoped,
   )
-  const exit = await Effect.runPromiseExit(program, { signal })
+  return outcomeOf(record, request.step, await Effect.runPromiseExit(program, { signal }), signal)
+}
+
+/** Encode a program's success or typed failure the same way for both hosts. A defect keeps its message only. */
+async function outcomeOf(
+  record: ProgramRecord,
+  step: string,
+  exit: Exit.Exit<unknown, unknown>,
+  signal?: AbortSignal,
+): Promise<ProgramResult> {
   if (Exit.isSuccess(exit)) {
     const encoded = await encodeWith(record.successSchema, exit.value)
-    if (Exit.isFailure(encoded)) return failed("OutputInvalid", `step "${request.step}" returned a value its success schema does not encode`)
+    if (Exit.isFailure(encoded)) return failed("OutputInvalid", `step "${step}" returned a value its success schema does not encode`)
     return { ok: true, value: encoded.value }
   }
-  if (signal.aborted || Cause.hasInterruptsOnly(exit.cause)) return failed("Interrupted", "the step was interrupted")
+  if (signal?.aborted === true || Cause.hasInterruptsOnly(exit.cause)) return failed("Interrupted", "the step was interrupted")
   const typed = Cause.findFail(exit.cause)
   if (typed._tag === "Success") {
     const error = typed.success.error
@@ -338,6 +408,32 @@ async function programStep(
 }
 
 /**
+ * A `Job.compute` in a Dynamic Worker. Only `ComputeServices` are provided; the Worker's `globalOutbound: null` refuses network
+ * even to a body that asks for it, and `JobContext.secret` always fails because there are none.
+ */
+async function computeStep(
+  repository: Repository,
+  files: Readonly<Record<string, string>>,
+  request: ComputeRequest,
+): Promise<ProgramResult> {
+  // No plan-digest check here, unlike a machine's Program step: a Worker has no file system for the source map, so
+  // the plan's source positions (part of its digest) cannot be rebuilt. The bundle was fetched by the digest the plan
+  // pins, so it is the code the plan was made from, and the program is found by its step id.
+  const described = await Effect.runPromiseExit(describeFrozen(repository, files, request.bundleDigest, request.commitMillis, request.seed))
+  if (Exit.isFailure(described)) return failed("PlanInvalid", problemsOf(described.cause).map((p) => p.message).join("; "))
+  const record: ProgramRecord | undefined = described.value.programs.get(request.step)
+  if (record === undefined) return failed("UnknownStep", `the plan has no program step "${request.step}"`)
+  if (record.kind !== "compute") return failed("UnknownStep", `"${request.step}" is not a Job.compute program`)
+  const program = record.execute(request.input).pipe(
+    // The client exists so a body that asks for one compiles and runs; `globalOutbound: null` is what refuses the call.
+    Effect.provide(FetchHttpClient.layer),
+    Effect.provideService(JobContext, jobContext(request.context, () => undefined, {}, "OIDC tokens are not available in Job.compute isolates")),
+    Effect.scoped,
+  )
+  return outcomeOf(record, request.step, await Effect.runPromiseExit(program))
+}
+
+/**
  * The host exported from the bundle. `ci/index.ts` supplies the repository; `files` are the contents of its `reads`, embedded
  * by the runner when it built this bundle. The host reads nothing else: an evaluation and a Program step see the same bytes.
  */
@@ -346,5 +442,6 @@ export function makeHost(repository: Repository, files: Readonly<Record<string, 
     reads: () => [...repository.reads],
     evaluate: (request) => evaluateOnce(repository, files, request),
     program: (request, emit, signal) => programStep(repository, files, request, emit, signal),
+    compute: (request) => computeStep(repository, files, request),
   }
 }

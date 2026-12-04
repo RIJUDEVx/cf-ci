@@ -31,7 +31,8 @@ export interface LaunchSpec {
 }
 export interface SnapshotRef { readonly platform: string; readonly value: Schema.Json; readonly expiresAt: number }
 export class LaunchError extends Schema.TaggedError<LaunchError>()("LaunchError", {
-  kind: Schema.Literals(["capacity", "rate-limited", "rejected", "ambiguous", "snapshot-gone"]), message: Schema.String,
+  /** "full": this install's own limit on machines. It is a queue, not a failure. */
+  kind: Schema.Literals(["full", "capacity", "rate-limited", "rejected", "ambiguous", "snapshot-gone"]), message: Schema.String,
 }) {}
 export class PlatformError extends Schema.TaggedError<PlatformError>()("PlatformError", { message: Schema.String }) {}
 

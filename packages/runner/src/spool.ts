@@ -25,6 +25,7 @@ export class Spool {
   #writing = false
   #writeFailure: Error | undefined
   #roomWaiters: Array<() => void> = []
+  #flushWaiters: Array<() => void> = []
   #appended = 0
   #flushedBytes = 0
   #flushedEvents = 0
@@ -66,6 +67,18 @@ export class Spool {
     this.#appended += 1
     this.#peakPendingBytes = Math.max(this.#peakPendingBytes, this.#pendingBytes)
     if (!this.#writing) void this.#writeLoop()
+  }
+
+  /**
+   * Resolves once `flushedEvents` reaches `target` (default: every event appended so far). A JobEnded
+   * append waits for this before it wakes the Syncer, so the wake finds the verdict on disk.
+   */
+  async waitFlushed(target?: number): Promise<void> {
+    const want = target ?? this.#appended
+    while (this.#flushedEvents < want) {
+      if (this.#writeFailure !== undefined) throw this.#writeFailure
+      await new Promise<void>((resolve) => this.#flushWaiters.push(resolve))
+    }
   }
 
   /**
@@ -128,10 +141,12 @@ export class Spool {
         }
         this.#flushedBytes = position
         this.#flushedEvents += lines
+        this.#wake(this.#flushWaiters)
       }
     } catch (error) {
       this.#writeFailure = error instanceof Error ? error : new Error(String(error))
       this.#wake(this.#roomWaiters)
+      this.#wake(this.#flushWaiters)
       this.#onFailure(this.#writeFailure)
     } finally {
       this.#writing = false

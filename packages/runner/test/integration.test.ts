@@ -118,7 +118,7 @@ export default Repository.make({
     expect((await run.exit).code).toBe(0)
 
     const ended = p.events.find((e): e is Extract<WireEvent, { _tag: "StepEnded" }> => e._tag === "StepEnded" && e.step === "check/build/double")
-    expect(ended?.outcome).toEqual({ status: "success", outputs: 42 })
+    expect(ended?.outcome).toMatchObject({ status: "success", outputs: 42 })
   })
 
   it("a claim whose plan digest is not what the bundle plans is PlanDrift, and the step's value is not reported", { timeout: 120_000 }, async () => {

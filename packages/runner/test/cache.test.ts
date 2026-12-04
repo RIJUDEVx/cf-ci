@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
 import { dirname, join } from "node:path"
 import { afterEach, describe, expect, it } from "vitest"
@@ -190,6 +190,25 @@ describe("hostile archives", () => {
     const file = join(sb.base, "truncated.tar.zst")
     writeFileSync(file, whole.subarray(0, Math.floor(whole.length / 2)))
     await expect(restoreCache({ file, roots: sb.roots, declared: [resolveCachePath("node_modules/.cache", sb.roots)] })).rejects.toThrow()
+  })
+
+  it("a file queued for its concurrent write never reaches a link an entry after it plants", async () => {
+    const sb = sandbox()
+    mkdirSync(join(sb.workdir, "node_modules/.cache"), { recursive: true })
+    writeFileSync(join(sb.workdir, "node_modules/.cache/inner.txt"), "inner\n")
+    // Every body is small enough to buffer, so each file's write is still outstanding when the link that replaces
+    // it plants: the writes go to the handles their ordered checks opened, never through the links into inner.txt.
+    // A restore that opens or checks out of archive order trips over its own entries and fails here.
+    const entries: RawEntry[] = []
+    for (let index = 0; index < 20; index++) {
+      entries.push({ name: `w/node_modules/.cache/s${index}`, body: "x".repeat(512 * 1024) })
+      entries.push({ name: `w/node_modules/.cache/s${index}`, typeflag: "2", linkname: "inner.txt" })
+    }
+    await restore(sb, entries)
+    expect(readFileSync(join(sb.workdir, "node_modules/.cache/inner.txt"), "utf8")).toBe("inner\n")
+    for (let index = 0; index < 20; index++) {
+      expect(readlinkSync(join(sb.workdir, `node_modules/.cache/s${index}`))).toBe("inner.txt")
+    }
   })
 
   it("an archive with a whole, valid tree restores that tree, and only that", async () => {

@@ -184,10 +184,14 @@ const scanExpr = (root: ExprNode): ExprScan => {
         hasElement = true
         break
       case "FilesHash":
+      case "FilesList":
       case "FilesChanged":
         break
       case "Get":
         stack.push({ node: node.of, depth: depth + 1 })
+        break
+      case "Split":
+        stack.push({ node: node.files, depth: depth + 1 })
         break
       case "Op":
         for (const arg of node.args) stack.push({ node: arg, depth: depth + 1 })
@@ -275,6 +279,36 @@ const checkRaw = (value: unknown): string | undefined => {
 }
 
 const jobOfStep = (stepId: string): string => stepId.split("/").slice(0, -1).join("/")
+
+/**
+ * A parallel group runs as one unit, so its steps must be consecutive: a
+ * group number seen again after another step (or after an ungrouped step) is rejected.
+ */
+const checkStepGroups = (
+  steps: ReadonlyArray<PlanStepType>,
+  job: PlanJobType,
+  at: (file: string, line: number, message: string) => void,
+): void => {
+  const finished = new Set<number>()
+  let current: number | undefined
+  for (const step of steps) {
+    const group = step.group
+    if (group === undefined) {
+      if (current !== undefined) {
+        finished.add(current)
+        current = undefined
+      }
+      continue
+    }
+    if (group === current) continue
+    if (finished.has(group)) {
+      at(job.source.file, job.source.line, `job "${job.id}" has non-consecutive parallel group ${group}`)
+    } else if (current !== undefined) {
+      finished.add(current)
+    }
+    current = group
+  }
+}
 
 export const decodePlan = (bytes: Uint8Array): Effect.Effect<{ readonly plan: Plan; readonly digest: PlanDigest }, PlanInvalid> =>
   Effect.gen(function* () {
@@ -463,6 +497,8 @@ export const decodePlan = (bytes: Uint8Array): Effect.Effect<{ readonly plan: Pl
           case "Pipeline":
             if (trigger.name.length === 0) at("plan", 0, `pipeline "${pipeline.name}" has a pipeline trigger with an empty name`)
             break
+          case "MergeGroup":
+            break
           default:
             break
         }
@@ -478,6 +514,16 @@ export const decodePlan = (bytes: Uint8Array): Effect.Effect<{ readonly plan: Pl
 
         if (job.steps.length === 0) at(file, line, `job "${job.id}" has no steps`)
         if (job.timeoutMillis < 1) at(file, line, `job "${job.id}" has timeoutMillis ${job.timeoutMillis}, must be >= 1`)
+        if (job.holdOnFailureMillis !== undefined) {
+          if (!Number.isInteger(job.holdOnFailureMillis) || job.holdOnFailureMillis < 0 || job.holdOnFailureMillis > 3_600_000) {
+            at(file, line, `job "${job.id}" has holdOnFailureMillis ${job.holdOnFailureMillis}, must be 0..3600000`)
+          }
+        }
+        if (job.previewPort !== undefined) {
+          if (!Number.isInteger(job.previewPort) || job.previewPort < 1 || job.previewPort > 65535) {
+            at(file, line, `job "${job.id}" has previewPort ${job.previewPort}, must be 1..65535`)
+          }
+        }
         if (job.effect._tag === "Restartable") {
           if (job.effect.infrastructureRetries < 0 || job.effect.failureRetries < 0) {
             at(file, line, `job "${job.id}" has negative retries`)
@@ -539,6 +585,12 @@ export const decodePlan = (bytes: Uint8Array): Effect.Effect<{ readonly plan: Pl
           if (job.privileged) at(file, line, `job "${job.id}" runs in an isolate and must not be privileged`)
           if (job.reuse !== undefined) at(file, line, `job "${job.id}" runs in an isolate and must not declare reuse`)
           if (job.base !== undefined) at(file, line, `job "${job.id}" runs in an isolate and must not declare base steps`)
+          if (job.holdOnFailureMillis !== undefined) {
+            at(file, line, `job "${job.id}" runs in an isolate and must not set holdOnFailureMillis`)
+          }
+          if (job.previewPort !== undefined) {
+            at(file, line, `job "${job.id}" runs in an isolate and must not set previewPort`)
+          }
         }
 
         if (job.matrix !== undefined) {
@@ -583,6 +635,8 @@ export const decodePlan = (bytes: Uint8Array): Effect.Effect<{ readonly plan: Pl
             else artifactNames.add(step.name)
           }
         }
+        checkStepGroups(job.steps, job, at)
+        if (job.base !== undefined) checkStepGroups(job.base.steps, job, at)
 
         // Expression scans: limits first, then references.
         const exprs = jobExprs(job)

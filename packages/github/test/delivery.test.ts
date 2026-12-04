@@ -105,8 +105,8 @@ describe("decodeDelivery", () => {
   })
 
   it("ignores PR actions we do not use and names the action", async () => {
-    const d = await deliver("pull_request", pr({ head: BASE_REPO, action: "labeled" }))
-    expect(d).toMatchObject({ _tag: "Ignored", event: "pull_request", action: "labeled" })
+    const d = await deliver("pull_request", pr({ head: BASE_REPO, action: "assigned" }))
+    expect(d).toMatchObject({ _tag: "Ignored", event: "pull_request", action: "assigned" })
   })
 
   it("normalizes a pull request with its title, labels, draft and base ref", async () => {
@@ -119,8 +119,40 @@ describe("decodeDelivery", () => {
       headSha: "h".repeat(40),
       baseSha: "b".repeat(40),
       actor: { login: "octocat", id: 7 },
-      pullRequest: { number: 42, title: "Fix", draft: false, labels: ["ci"], baseRef: "main" },
+      pullRequest: { number: 42, title: "Fix", draft: false, labels: ["ci"], baseRef: "main", headRef: "refs/heads/feature" },
     })
+  })
+
+  // A deleted fork has head.repo = null but head.ref is still there: the ref names the branch that was proposed.
+  it("a fork pull request whose head repo is null still decodes, with its head ref", async () => {
+    const e = asEvent(await deliver("pull_request", pr({ head: null })))
+    expect(e.kind).toBe("pull_request")
+    expect(e.pullRequest?.headRepo).toBeNull()
+    expect(e.pullRequest?.headRef).toBe("refs/heads/feature")
+  })
+
+  it("an edited pull request decodes as an event with its action", async () => {
+    for (const action of ["edited", "labeled", "unlabeled"]) {
+      const e = asEvent(await deliver("pull_request", pr({ head: BASE_REPO, action })))
+      expect(e.kind).toBe("pull_request")
+      expect(e.action).toBe(action)
+      expect(e.pullRequest?.headRef).toBe("refs/heads/feature")
+    }
+  })
+
+  it("a synchronize pull request carries the top-level before", async () => {
+    const e = asEvent(await deliver("pull_request", { ...pr({ head: BASE_REPO }), before: "a".repeat(40), after: "h".repeat(40) }))
+    expect(e.action).toBe("synchronize")
+    expect(e.before).toBe("a".repeat(40))
+  })
+
+  it("a push keeps its before", async () => {
+    const e = asEvent(await deliver("push", {
+      ref: "refs/heads/main", before: "a".repeat(40), after: "c".repeat(40), deleted: false,
+      repository: BASE_REPO, sender: SENDER,
+    }))
+    expect(e.before).toBe("a".repeat(40))
+    expect(e.baseSha).toBe("a".repeat(40))
   })
 
   it("rejects a delivery without a delivery id", async () => {

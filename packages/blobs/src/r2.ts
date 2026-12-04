@@ -15,11 +15,23 @@ export interface BucketHead {
 
 export interface BucketBody extends BucketHead {
   readonly body: ReadableStream<Uint8Array>
+  /** The slice R2 says it served (`object.range` next to `object.size`).
+   *  Blobs only sends `{offset, length?}` and `{suffix}`, but the binding's
+   *  own union is wider, so the return side carries it whole. Absent on
+   *  whole-object gets. */
+  readonly range?: BucketServedRange
 }
 
 export interface BucketRange {
   readonly offset: number
   readonly length?: number
+}
+
+/** The slice shapes a ranged `get` can hand back. */
+export interface BucketServedRange {
+  readonly offset?: number | undefined
+  readonly length?: number | undefined
+  readonly suffix?: number | undefined
 }
 
 export interface BucketGetOptions {

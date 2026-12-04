@@ -9,6 +9,27 @@ import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
 import { type AppKeyInvalid, signAppJwt } from "./app.ts"
+import {
+  BranchPoliciesReply,
+  CustomRulesReply,
+  EnvironmentReply,
+  EnvironmentSecretsReply,
+  EnvironmentVariablesReply,
+  RepositoryVariablesReply,
+  decodeEnvironment,
+  type Environment,
+  type EnvironmentSecretName,
+  type EnvironmentVariable,
+} from "./environments.ts"
+import {
+  DeploymentCreated,
+  DeploymentsReply,
+  deploymentPayload,
+  toDeploymentSummary,
+  type DeploymentInput,
+  type DeploymentStatusInput,
+  type DeploymentSummary,
+} from "./deployments.ts"
 import type { ChangedListing, TreeListing } from "./files.ts"
 
 // ---- Typed errors. Messages come from GitHub's response body; no request header ever reaches an error.
@@ -24,6 +45,16 @@ export class Forbidden extends Schema.TaggedError<Forbidden>()("Forbidden", { pa
 /** 5xx, network failure, or timeout. Retried only for idempotent calls. */
 export class Transient extends Schema.TaggedError<Transient>()("Transient", {
   status: Schema.optionalKey(Schema.Number),
+  message: Schema.String,
+}) {}
+/** A deployment GitHub refused: required status checks not passed, or a merge conflict. Carries GitHub's message. */
+export class DeploymentConflict extends Schema.TaggedError<DeploymentConflict>()("DeploymentConflict", {
+  status: Schema.Number,
+  message: Schema.String,
+}) {}
+/** A deployment GitHub rejected as invalid: unknown contexts, bad environment, spam. Carries GitHub's message. */
+export class DeploymentUnprocessable extends Schema.TaggedError<DeploymentUnprocessable>()("DeploymentUnprocessable", {
+  status: Schema.Number,
   message: Schema.String,
 }) {}
 /** Any other non-2xx answer: validation failures, conflicts, bad credentials. Never retried. */
@@ -47,6 +78,8 @@ export type GitHubError =
   | Malformed
   | ScopeInvalid
   | UnknownRuleKind
+  | DeploymentConflict
+  | DeploymentUnprocessable
   | AppKeyInvalid
 
 // ---- Shapes
@@ -87,6 +120,8 @@ export interface CheckRunInput {
   readonly status: "queued" | "in_progress" | "completed"
   readonly conclusion?: "success" | "failure" | "neutral" | "cancelled" | "skipped" | "timed_out" | "action_required"
   readonly detailsUrl?: string
+  /** Buttons while waiting: max 3, label <= 20, description <= 40, identifier <= 20. */
+  readonly actions?: ReadonlyArray<{ readonly label: string; readonly description: string; readonly identifier: string }>
   readonly output?: {
     readonly title: string
     readonly summary: string
@@ -235,6 +270,10 @@ export interface GitHubShape {
   readonly compareFiles: (repo: RepoRef, base: string, head: string) => Effect.Effect<ChangedListing, GitHubError>
   /** Paths changed by a pull request, up to 3000 files. `truncated` when the cap was reached. */
   readonly pullRequestFiles: (repo: RepoRef, pullNumber: number) => Effect.Effect<ChangedListing, GitHubError>
+  /** Whether `commit` is `head` or one of its ancestors. */
+  readonly contains: (repo: RepoRef, head: string, commit: string) => Effect.Effect<boolean, GitHubError>
+  /** The commit a branch, tag or sha names. An annotated tag names the commit it points at. */
+  readonly commitOf: (repo: RepoRef, ref: string) => Effect.Effect<string, GitHubError>
   readonly getRef: (repo: RepoRef, ref: string) => Effect.Effect<{ readonly ref: string; readonly sha: string; readonly type: string }, GitHubError>
   readonly getCommit: (repo: RepoRef, sha: string) => Effect.Effect<{ readonly sha: string; readonly treeSha: string; readonly parents: ReadonlyArray<string> }, GitHubError>
   /** Failed app webhook deliveries, one page. Pass `nextCursor` back for the next page. */
@@ -242,6 +281,61 @@ export interface GitHubShape {
   readonly redeliver: (deliveryId: number) => Effect.Effect<void, GitHubError>
   /** Whether a branch is protected. Unknown rule kinds with no known kind fail with `UnknownRuleKind`. */
   readonly protection: (repo: RepoRef, branch: string) => Effect.Effect<{ readonly protected: boolean; readonly sources: ReadonlyArray<"branch" | "ruleset"> }, GitHubError>
+  /**
+   * The live environment: protection rules plus custom branch patterns. Unknown
+   * rule kinds are kept (see `unknownRuleTypes`) so the gate can fail closed.
+   * Reads deploy-time state, so the token is minted per call like every other read.
+   */
+  readonly getEnvironment: (repo: RepoRef, environment: string) => Effect.Effect<Environment, GitHubError>
+  /** One page of environment variables (values included: variables are not secret). */
+  readonly listEnvironmentVariables: (
+    repo: RepoRef,
+    environment: string,
+    page?: number,
+  ) => Effect.Effect<{ readonly variables: ReadonlyArray<EnvironmentVariable>; readonly totalCount: number }, GitHubError>
+  /** Environment secret names and dates only. GitHub never returns values; neither do we. */
+  readonly listEnvironmentSecretNames: (
+    repo: RepoRef,
+    environment: string,
+  ) => Effect.Effect<{ readonly secrets: ReadonlyArray<EnvironmentSecretName>; readonly totalCount: number }, GitHubError>
+  /** Repository variables (values included). */
+  readonly listRepositoryVariables: (
+    repo: RepoRef,
+  ) => Effect.Effect<{ readonly variables: ReadonlyArray<EnvironmentVariable>; readonly totalCount: number }, GitHubError>
+  /** Whether a user is an active team member. A 404 is "not a member", not an error. */
+  readonly teamMembership: (
+    repo: RepoRef,
+    org: string,
+    team: string,
+    username: string,
+  ) => Effect.Effect<{ readonly member: boolean; readonly role?: string }, GitHubError>
+  /** A user's permission on the repository. */
+  readonly collaboratorPermission: (
+    repo: RepoRef,
+    username: string,
+  ) => Effect.Effect<{ readonly permission: "admin" | "maintain" | "write" | "triage" | "read" }, GitHubError>
+  /**
+   * Creates a deployment with `auto_merge: false` and our `cfci` payload. A 409
+   * (checks not passed / merge conflict) rejects the job; a 422 (bad contexts)
+   * is author error. Never retried: a second POST would create a second
+   * deployment. After a lost reply, list by sha+environment and reuse the one
+   * carrying our payload instead of creating another.
+   */
+  readonly createDeployment: (
+    repo: RepoRef,
+    input: DeploymentInput,
+  ) => Effect.Effect<{ readonly id: number }, GitHubError | DeploymentConflict | DeploymentUnprocessable>
+  /** Posts a deployment status. Not retried: statuses are an append-only log. */
+  readonly createDeploymentStatus: (
+    repo: RepoRef,
+    deploymentId: number,
+    input: DeploymentStatusInput,
+  ) => Effect.Effect<void, GitHubError>
+  /** Deployments for a sha+environment, newest first. Find ours by payload. */
+  readonly listDeployments: (
+    repo: RepoRef,
+    query: { readonly sha?: string; readonly environment?: string },
+  ) => Effect.Effect<ReadonlyArray<DeploymentSummary>, GitHubError>
 }
 
 export interface FailedDelivery {
@@ -264,6 +358,8 @@ const TreeReply = Schema.Struct({
   truncated: Schema.Boolean,
   tree: Schema.Array(Schema.Struct({ path: Schema.String, type: Schema.String, sha: Schema.String })),
 })
+const CompareStatusReply = Schema.Struct({ status: Schema.String })
+const ShaReply = Schema.Struct({ sha: Schema.String })
 const CompareReply = Schema.Struct({
   files: Schema.Array(Schema.Struct({ filename: Schema.String, previous_filename: Schema.optionalKey(Schema.String) })),
 })
@@ -281,6 +377,10 @@ const DeliveriesReply = Schema.Array(Schema.Struct({
 const BranchReply = Schema.Struct({ protected: Schema.Boolean })
 const RulesReply = Schema.Array(Schema.Struct({ type: Schema.String }))
 const CheckRunCreated = Schema.Struct({ id: Schema.Number })
+const TeamMembershipReply = Schema.Struct({ state: Schema.Literals(["active", "pending"]), role: Schema.String })
+const CollaboratorPermissionReply = Schema.Struct({
+  permission: Schema.Literals(["admin", "maintain", "write", "triage", "read"]),
+})
 
 const decodeReply = <S extends Schema.Constraint>(schema: S, body: unknown, path: string) =>
   Schema.decodeUnknownEffect(schema)(body).pipe(
@@ -458,6 +558,13 @@ export const layer = (config: GitHubConfig): Layer.Layer<GitHubClient, never, Ht
             status: input.status,
             ...(input.conclusion === undefined ? {} : { conclusion: input.conclusion }),
             ...(input.detailsUrl === undefined ? {} : { details_url: input.detailsUrl }),
+            ...(input.actions === undefined ? {} : {
+              actions: input.actions.slice(0, 3).map((a) => ({
+                label: a.label.slice(0, 20),
+                description: a.description.slice(0, 40),
+                identifier: a.identifier.slice(0, 20),
+              })),
+            }),
           }
 
           const firstBatch = batches[0]
@@ -521,6 +628,24 @@ export const layer = (config: GitHubConfig): Layer.Layer<GitHubClient, never, Ht
             truncated: compare.files.length >= COMPARE_FILE_CAP,
             paths: compare.files.flatMap((f) => (f.previous_filename === undefined ? [f.filename] : [f.filename, f.previous_filename])),
           }
+        })
+
+      const contains = (repo: RepoRef, head: string, commit: string): Effect.Effect<boolean, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          const token = yield* tokenFor(repo, { contents: "read" })
+          const path = `${repoPath(repo)}/compare/${yield* segments(commit)}...${yield* segments(head)}`
+          const reply = yield* decodeReply(CompareStatusReply, (yield* send(yield* build("GET", path, token, { query: { per_page: "1" } }), path, true)).body, path)
+          // GitHub compares any two commits: only these two say that nothing in `commit` is missing from `head`.
+          return reply.status === "ahead" || reply.status === "identical"
+        }).pipe(Effect.catchIf((e): e is NotFound => e._tag === "NotFound", () => Effect.succeed(false)))
+
+      const commitOf = (repo: RepoRef, ref: string): Effect.Effect<string, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          const token = yield* tokenFor(repo, { contents: "read" })
+          const path = `${repoPath(repo)}/commits/${yield* segments(ref)}`
+          return (yield* decodeReply(ShaReply, (yield* send(yield* build("GET", path, token), path, true)).body, path)).sha
         })
 
       const pullRequestFiles = (repo: RepoRef, pullNumber: number): Effect.Effect<ChangedListing, GitHubError> =>
@@ -608,17 +733,229 @@ export const layer = (config: GitHubConfig): Layer.Layer<GitHubClient, never, Ht
           return { protected: sources.length > 0, sources }
         })
 
+      const getEnvironment = (repo: RepoRef, environment: string): Effect.Effect<Environment, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          if (environment === "") return yield* new ScopeInvalid({ reason: "environment name is empty" })
+          const token = yield* tokenFor(repo, { actions: "read" })
+          const path = `${repoPath(repo)}/environments/${encodeURIComponent(environment)}`
+          const reply = yield* decodeReply(EnvironmentReply, (yield* send(yield* build("GET", path, token), path, true)).body, path)
+          const rulesPath = `${path}/deployment_protection_rules`
+          const custom = yield* decodeReply(CustomRulesReply, (yield* send(yield* build("GET", rulesPath, token), rulesPath, true)).body, rulesPath)
+          const customRules = custom.custom_deployment_protection_rules.filter((r) => r.enabled).map((r) => r.app.slug)
+          let customBranchPolicies: ReadonlyArray<string> = []
+          let customTagPolicies: ReadonlyArray<string> = []
+          if (reply.deployment_branch_policy !== null && reply.deployment_branch_policy.custom_branch_policies) {
+            const policiesPath = `${path}/deployment-branch-policies`
+            const policies = yield* decodeReply(
+              BranchPoliciesReply,
+              (yield* send(yield* build("GET", policiesPath, token, { query: { per_page: "100" } }), policiesPath, true)).body,
+              policiesPath,
+            )
+            customBranchPolicies = policies.branch_policies.filter((p) => p.type !== "tag").map((p) => p.name)
+            customTagPolicies = policies.branch_policies.filter((p) => p.type === "tag").map((p) => p.name)
+          }
+          return decodeEnvironment(reply, customBranchPolicies, customTagPolicies, customRules)
+        })
+
+      const listEnvironmentVariables = (
+        repo: RepoRef,
+        environment: string,
+        page = 1,
+      ): Effect.Effect<{ readonly variables: ReadonlyArray<EnvironmentVariable>; readonly totalCount: number }, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          if (environment === "") return yield* new ScopeInvalid({ reason: "environment name is empty" })
+          const token = yield* tokenFor(repo, { environments: "read" })
+          const path = `${repoPath(repo)}/environments/${encodeURIComponent(environment)}/variables`
+          const reply = yield* decodeReply(
+            EnvironmentVariablesReply,
+            (yield* send(yield* build("GET", path, token, { query: { per_page: "100", page: String(page) } }), path, true)).body,
+            path,
+          )
+          return {
+            variables: reply.variables.map((v) => ({ name: v.name, value: v.value, createdAt: v.created_at, updatedAt: v.updated_at })),
+            totalCount: reply.total_count,
+          }
+        })
+
+      const listEnvironmentSecretNames = (
+        repo: RepoRef,
+        environment: string,
+      ): Effect.Effect<{ readonly secrets: ReadonlyArray<EnvironmentSecretName>; readonly totalCount: number }, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          if (environment === "") return yield* new ScopeInvalid({ reason: "environment name is empty" })
+          const token = yield* tokenFor(repo, { environments: "read" })
+          const path = `${repoPath(repo)}/environments/${encodeURIComponent(environment)}/secrets`
+          const reply = yield* decodeReply(
+            EnvironmentSecretsReply,
+            (yield* send(yield* build("GET", path, token, { query: { per_page: "100" } }), path, true)).body,
+            path,
+          )
+          return {
+            secrets: reply.secrets.map((s) => ({ name: s.name, createdAt: s.created_at, updatedAt: s.updated_at })),
+            totalCount: reply.total_count,
+          }
+        })
+
+      const listRepositoryVariables = (
+        repo: RepoRef,
+      ): Effect.Effect<{ readonly variables: ReadonlyArray<EnvironmentVariable>; readonly totalCount: number }, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          const token = yield* tokenFor(repo, { variables: "read" })
+          const path = `${repoPath(repo)}/actions/variables`
+          const reply = yield* decodeReply(
+            RepositoryVariablesReply,
+            (yield* send(yield* build("GET", path, token, { query: { per_page: "100" } }), path, true)).body,
+            path,
+          )
+          return {
+            variables: reply.variables.map((v) => ({ name: v.name, value: v.value, createdAt: v.created_at, updatedAt: v.updated_at })),
+            totalCount: reply.total_count,
+          }
+        })
+
+      const teamMembership = (
+        repo: RepoRef,
+        org: string,
+        team: string,
+        username: string,
+      ): Effect.Effect<{ readonly member: boolean; readonly role?: string }, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          if (org === "" || team === "" || username === "") {
+            return yield* new ScopeInvalid({ reason: "org, team and username must not be empty" })
+          }
+          const token = yield* tokenFor(repo, { members: "read" })
+          const path = `/orgs/${encodeURIComponent(org)}/teams/${encodeURIComponent(team)}/memberships/${encodeURIComponent(username)}`
+          const reply = yield* send(yield* build("GET", path, token), path, true).pipe(
+            Effect.catchIf(
+              (e): e is NotFound => e._tag === "NotFound",
+              () => Effect.succeed(undefined),
+            ),
+          )
+          if (reply === undefined) return { member: false }
+          const decoded = yield* decodeReply(TeamMembershipReply, reply.body, path)
+          return { member: decoded.state === "active", role: decoded.role }
+        })
+
+      const collaboratorPermission = (
+        repo: RepoRef,
+        username: string,
+      ): Effect.Effect<{ readonly permission: "admin" | "maintain" | "write" | "triage" | "read" }, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          if (username === "") return yield* new ScopeInvalid({ reason: "username is empty" })
+          const token = yield* tokenFor(repo, { metadata: "read" })
+          const path = `${repoPath(repo)}/collaborators/${encodeURIComponent(username)}/permission`
+          const reply = yield* decodeReply(CollaboratorPermissionReply, (yield* send(yield* build("GET", path, token), path, true)).body, path)
+          return { permission: reply.permission }
+        })
+
+      const createDeployment = (
+        repo: RepoRef,
+        input: DeploymentInput,
+      ): Effect.Effect<{ readonly id: number }, GitHubError | DeploymentConflict | DeploymentUnprocessable> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          if (input.ref === "" || input.environment === "") {
+            return yield* new ScopeInvalid({ reason: "deployment needs a ref and an environment" })
+          }
+          const token = yield* tokenFor(repo, { deployments: "write" })
+          const path = `${repoPath(repo)}/deployments`
+          const req = yield* build("POST", path, token, {
+            body: {
+              ref: input.ref,
+              environment: input.environment,
+              auto_merge: false,
+              required_contexts: [...input.requiredContexts],
+              payload: deploymentPayload(input.key),
+              ...(input.description === undefined ? {} : { description: input.description }),
+              ...(input.task === undefined ? {} : { task: input.task }),
+              ...(input.transientEnvironment === undefined ? {} : { transient_environment: input.transientEnvironment }),
+              ...(input.productionEnvironment === undefined ? {} : { production_environment: input.productionEnvironment }),
+            },
+          })
+          // Not retried: each attempt would create another deployment.
+          const response = yield* http.execute(req).pipe(Effect.mapError(() => new Transient({ message: "transport failure" })))
+          const text = yield* response.text.pipe(Effect.mapError(() => new Transient({ message: "body read failed" })))
+          const body = jsonOrMessage(text)
+          if (response.status >= 200 && response.status < 300) {
+            const created = yield* decodeReply(DeploymentCreated, body, path)
+            return { id: created.id }
+          }
+          const message = messageOf(body)
+          if (response.status === 409) return yield* new DeploymentConflict({ status: 409, message })
+          if (response.status === 422) return yield* new DeploymentUnprocessable({ status: 422, message })
+          const now = yield* Clock.currentTimeMillis
+          return yield* Effect.fail(classify(path, response.status, {
+            retryAfter: headerOf(response, "retry-after"),
+            remaining: headerOf(response, "x-ratelimit-remaining"),
+            reset: headerOf(response, "x-ratelimit-reset"),
+          }, message, now))
+        })
+
+      const createDeploymentStatus = (
+        repo: RepoRef,
+        deploymentId: number,
+        input: DeploymentStatusInput,
+      ): Effect.Effect<void, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          const token = yield* tokenFor(repo, { deployments: "write" })
+          const path = `${repoPath(repo)}/deployments/${deploymentId}/statuses`
+          const req = yield* build("POST", path, token, {
+            body: {
+              state: input.state,
+              ...(input.description === undefined ? {} : { description: input.description }),
+              ...(input.logUrl === undefined ? {} : { log_url: input.logUrl }),
+              ...(input.environmentUrl === undefined ? {} : { environment_url: input.environmentUrl }),
+              ...(input.autoInactive === undefined ? {} : { auto_inactive: input.autoInactive }),
+            },
+          })
+          // Not retried: statuses append; a repeated status would duplicate the log line.
+          yield* send(req, path, false)
+        })
+
+      const listDeployments = (
+        repo: RepoRef,
+        query: { readonly sha?: string; readonly environment?: string },
+      ): Effect.Effect<ReadonlyArray<DeploymentSummary>, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          const token = yield* tokenFor(repo, { deployments: "read" })
+          const path = `${repoPath(repo)}/deployments`
+          const params: Record<string, string> = { per_page: "100" }
+          if (query.sha !== undefined) params.sha = query.sha
+          if (query.environment !== undefined) params.environment = query.environment
+          const reply = yield* decodeReply(DeploymentsReply, (yield* send(yield* build("GET", path, token, { query: params }), path, true)).body, path)
+          return reply.map(toDeploymentSummary)
+        })
+
       return GitHubClient.of({
         installationToken,
         ensureCheckRun,
         getTree,
         compareFiles,
+        contains,
+        commitOf,
         pullRequestFiles,
         getRef,
         getCommit,
         failedDeliveries,
         redeliver,
         protection,
+        getEnvironment,
+        listEnvironmentVariables,
+        listEnvironmentSecretNames,
+        listRepositoryVariables,
+        teamMembership,
+        collaboratorPermission,
+        createDeployment,
+        createDeploymentStatus,
+        listDeployments,
       })
     }),
   )

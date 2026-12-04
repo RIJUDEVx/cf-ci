@@ -4,8 +4,8 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "no
 import { tmpdir } from "node:os"
 import { join } from "node:path"
 import type { AddressInfo } from "node:net"
-import { afterEach, beforeEach, describe, expect, it } from "vitest"
-import { digestFile, downloadVerified, DigestMismatch, putFile, type Digest } from "../src/archive.ts"
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest"
+import { digestFile, downloadVerified, DigestMismatch, DOWNLOAD_PART_BYTES, putBufferChunks, putFile, type Digest } from "../src/archive.ts"
 
 // Failures this file is written to catch, in order of harm:
 // 1. A multipart upload completes with parts that are not the file (a wrong offset, a dropped part, a reordered part).
@@ -13,14 +13,20 @@ import { digestFile, downloadVerified, DigestMismatch, putFile, type Digest } fr
 // 3. A failed multipart upload is not aborted, and the server keeps the parts.
 // 4. A download is accepted when it is short, or when its bytes are not the digest the plan names.
 // 5. A ranged download writes a range at the wrong offset, or accepts a range that answers another span.
+// 6. A part that ends early, fails twice, or stalls is not fetched again, so a transient fault loses the download.
+// 7. A small object costs more than the one request its first range already answers.
+// 8. A failed download leaves the file behind, or requests open after a part finally fails.
 
 const MIB = 1024 * 1024
+/** Past the client's 10 s stall timeout: a part held this long must be aborted and fetched again. */
+const STALL_TEST_MILLIS = 11_000
 const sha256 = (bytes: Buffer): string => createHash("sha256").update(bytes).digest("hex")
 
 /**
  * A blob server that does what the control plane's `handlePut` and object GET do, for the requests the runner makes: a single
  * PUT with `x-content-sha256`, `?create`, `?part=N&upload=ID`, `?complete&upload=ID` (JSON `{etags}`), `?abort&upload=ID`, and
- * GET with single ranges. Objects are keyed by the `token` query value, as the runner's upload URLs are.
+ * GET with single ranges (with injectable 500s, truncation, wrong spans, stalls and delays). Objects are keyed by the `token`
+ * query value, as the runner's upload URLs are.
  */
 class BlobServer {
   readonly objects = new Map<string, Buffer>()
@@ -30,6 +36,19 @@ class BlobServer {
   /** Object keys whose GET bodies end early: the connection closes before the length the headers promised. */
   readonly truncated = new Set<string>()
   readonly requests: string[] = []
+  /** Range starts whose next reply ends early, once each: the part is fetched again. */
+  readonly truncateStarts = new Set<number>()
+  /** Range starts failing this many times with 500 before one succeeds. */
+  readonly rangeFailures = new Map<number, number>()
+  /** Range starts answered with a wrong content-range, every time: the download is refused. */
+  readonly badSpanStarts = new Set<number>()
+  /** Range starts whose first bytes arrive only after the client's stall timeout, once each: the part is fetched again. */
+  readonly stallStarts = new Set<number>()
+  /** Milliseconds each range reply waits before its body: overlaps the parallel parts. */
+  rangeDelayMillis = 0
+  /** Range replies currently open, and the most open at once. */
+  inflightRanges = 0
+  maxInflightRanges = 0
   ranges = 0
   aborts = 0
   #server: Server | undefined
@@ -66,28 +85,46 @@ class BlobServer {
     if (req.method === "GET") {
       const object = this.objects.get(key)
       if (object === undefined) return reply(res, 404, { error: "not found" })
-      let status = 200
-      let slice = object
-      const headers: Record<string, string> = {}
       const range = req.headers["range"]
       if (range !== undefined) {
         const match = /^bytes=(\d+)-(\d+)$/.exec(range)
         if (match === null) return reply(res, 416, { error: "range" })
         const start = Number(match[1])
+        if (start >= object.length) return reply(res, 416, { error: "range" })
         const end = Math.min(Number(match[2]), object.length - 1)
-        slice = object.subarray(start, end + 1)
-        status = 206
-        headers["content-range"] = `bytes ${start}-${end}/${object.length}`
         this.ranges++
+        this.inflightRanges++
+        this.maxInflightRanges = Math.max(this.maxInflightRanges, this.inflightRanges)
+        res.on("close", () => {
+          this.inflightRanges--
+        })
+        const left = this.rangeFailures.get(start) ?? 0
+        if (left > 0) {
+          this.rangeFailures.set(start, left - 1)
+          return reply(res, 500, { error: "injected" })
+        }
+        if (this.stallStarts.delete(start)) await new Promise<void>((resolve) => setTimeout(resolve, STALL_TEST_MILLIS))
+        if (res.destroyed) return
+        if (this.rangeDelayMillis > 0) await new Promise<void>((resolve) => setTimeout(resolve, this.rangeDelayMillis))
+        if (res.destroyed) return
+        const slice = object.subarray(start, end + 1)
+        const span = this.badSpanStarts.has(start) ? `bytes ${start}-${end}/${object.length + 1}` : `bytes ${start}-${end}/${object.length}`
+        res.writeHead(206, { "content-range": span, "content-length": String(slice.length) })
+        if (this.truncateStarts.delete(start) || this.truncated.has(key)) {
+          res.write(slice.subarray(0, Math.floor(slice.length / 2)))
+          res.destroy()
+          return
+        }
+        res.end(slice)
+        return
       }
-      headers["content-length"] = String(slice.length)
-      res.writeHead(status, headers)
+      res.writeHead(200, { "content-length": String(object.length) })
       if (this.truncated.has(key)) {
-        res.write(slice.subarray(0, Math.floor(slice.length / 2)))
+        res.write(object.subarray(0, Math.floor(object.length / 2)))
         res.destroy()
         return
       }
-      res.end(slice)
+      res.end(object)
       return
     }
 
@@ -223,6 +260,18 @@ describe("upload", () => {
     expect(server.aborts).toBe(1)
     expect(server.uploads.size).toBe(0)
   })
+
+  it("in-memory buffer chunks upload via single PUT and multipart identically to files", { timeout: 120_000 }, async () => {
+    const small = randomBytes(512 * 1024)
+    const smallChunks = [small.subarray(0, 200_000), small.subarray(200_000)]
+    await putBufferChunks(server.url("mem-small"), smallChunks, { sha256: sha256(small), bytes: small.length })
+    expect(server.objects.get("mem-small")?.equals(small)).toBe(true)
+
+    const big = randomBytes(65 * MIB)
+    const bigChunks = [big.subarray(0, 20 * MIB), big.subarray(20 * MIB, 45 * MIB), big.subarray(45 * MIB)]
+    await putBufferChunks(server.url("mem-big"), bigChunks, { sha256: sha256(big), bytes: big.length })
+    expect(server.objects.get("mem-big")?.equals(big)).toBe(true)
+  })
 })
 
 describe("download", () => {
@@ -241,13 +290,96 @@ describe("download", () => {
     expect(existsSync(dest)).toBe(false)
   })
 
-  it("a download of more than 64 MiB is fetched in parallel ranges, and verified", { timeout: 120_000 }, async () => {
+  it("a download of more than 64 MiB is fetched in parallel 16 MiB ranges, and verified", { timeout: 120_000 }, async () => {
     const bytes = randomBytes(65 * MIB)
     server.objects.set("big", bytes)
     const dest = join(dir, "big.bin")
     await downloadVerified(server.url("big"), dest, sha256(bytes))
     expect(readFileSync(dest).equals(bytes)).toBe(true)
-    expect(server.ranges).toBe(3)
+    expect(server.ranges).toBe(5)
+    expect(server.requests).toHaveLength(5)
+  })
+
+  it("a ranged download whose bytes are not the digest is a DigestMismatch, and nothing is left behind", { timeout: 120_000 }, async () => {
+    server.objects.set("bigwrong", randomBytes(65 * MIB))
+    const dest = join(dir, "bigwrong.bin")
+    await expect(downloadVerified(server.url("bigwrong"), dest, "0".repeat(64))).rejects.toBeInstanceOf(DigestMismatch)
+    expect(existsSync(dest)).toBe(false)
+  })
+
+  it("a small object takes exactly one request: the first range already holds it", { timeout: 60_000 }, async () => {
+    const bytes = randomBytes(2 * MIB)
+    server.objects.set("one", bytes)
+    const dest = join(dir, "one.bin")
+    await downloadVerified(server.url("one"), dest, sha256(bytes))
+    expect(readFileSync(dest).equals(bytes)).toBe(true)
+    expect(server.requests).toEqual(["GET object"])
+  })
+
+  it("an empty object answers 416 and downloads as zero bytes", { timeout: 60_000 }, async () => {
+    const bytes = Buffer.alloc(0)
+    server.objects.set("empty", bytes)
+    const dest = join(dir, "empty.bin")
+    await downloadVerified(server.url("empty"), dest, sha256(bytes))
+    expect(readFileSync(dest).equals(bytes)).toBe(true)
+  })
+
+  it("a large object downloads with 32 parts in flight", { timeout: 180_000 }, async () => {
+    const bytes = Buffer.alloc(321 * MIB)
+    server.objects.set("wide", bytes)
+    server.rangeDelayMillis = 500
+    const dest = join(dir, "wide.bin")
+    await downloadVerified(server.url("wide"), dest, sha256(bytes))
+    expect((await digestOf(dest)).sha256).toBe(sha256(bytes))
+    // 21 parts of 16 MiB: all of them at once, where the pool used to stop at 16.
+    expect(server.maxInflightRanges).toBe(21)
+    expect(server.ranges).toBe(21)
+  })
+
+  it("a part that ends early is fetched again and the file is right", { timeout: 120_000 }, async () => {
+    const bytes = randomBytes(33 * MIB)
+    server.objects.set("refetch", bytes)
+    server.truncateStarts.add(DOWNLOAD_PART_BYTES)
+    const dest = join(dir, "refetch.bin")
+    await downloadVerified(server.url("refetch"), dest, sha256(bytes))
+    expect(readFileSync(dest).equals(bytes)).toBe(true)
+  })
+
+  it("a part answering 500 twice is fetched again and the file is right", { timeout: 120_000 }, async () => {
+    const bytes = randomBytes(33 * MIB)
+    server.objects.set("flaky", bytes)
+    server.rangeFailures.set(DOWNLOAD_PART_BYTES, 2)
+    const dest = join(dir, "flaky.bin")
+    await downloadVerified(server.url("flaky"), dest, sha256(bytes))
+    expect(readFileSync(dest).equals(bytes)).toBe(true)
+    expect(server.ranges).toBe(5)
+  })
+
+  it("a part that stalls is aborted and fetched again, and the file is right", { timeout: 120_000 }, async () => {
+    const bytes = randomBytes(33 * MIB)
+    server.objects.set("stall", bytes)
+    server.stallStarts.add(DOWNLOAD_PART_BYTES)
+    const dest = join(dir, "stall.bin")
+    await downloadVerified(server.url("stall"), dest, sha256(bytes))
+    expect(readFileSync(dest).equals(bytes)).toBe(true)
+  })
+
+  it("a part answering another span fails the download and deletes the file", { timeout: 120_000 }, async () => {
+    const bytes = randomBytes(33 * MIB)
+    server.objects.set("wrong", bytes)
+    server.badSpanStarts.add(DOWNLOAD_PART_BYTES)
+    const dest = join(dir, "wrong.bin")
+    await expect(downloadVerified(server.url("wrong"), dest, sha256(bytes))).rejects.toThrow("another span")
+    expect(existsSync(dest)).toBe(false)
+  })
+
+  it("a permanently failing part fails the download without leaving the file or open requests", { timeout: 120_000 }, async () => {
+    server.objects.set("doomed", randomBytes(33 * MIB))
+    server.rangeFailures.set(DOWNLOAD_PART_BYTES, 100)
+    const dest = join(dir, "doomed.bin")
+    await expect(downloadVerified(server.url("doomed"), dest, "f".repeat(64))).rejects.toThrow("HTTP 500")
+    expect(existsSync(dest)).toBe(false)
+    await vi.waitFor(() => expect(server.inflightRanges).toBe(0), { timeout: 10_000 })
   })
 
   it("a short download is truncated: an error, and no file", { timeout: 60_000 }, async () => {

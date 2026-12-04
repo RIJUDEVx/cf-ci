@@ -64,6 +64,18 @@ describe("deep links round-trip", () => {
     expect(lib.parseRoute(lib.routeHash(route))).toEqual(route)
   })
 
+  it("round-trips the dispatch form and the schedules, stats, and audit lists", () => {
+    expect(lib.parseRoute(lib.routeHash({ view: "dispatch" }))).toEqual({ view: "dispatch" })
+    const schedules = { view: "schedules", repository: "acme/shop" }
+    expect(lib.parseRoute(lib.routeHash(schedules))).toEqual(schedules)
+    expect(lib.parseRoute(lib.routeHash({ view: "schedules", repository: "" }))).toEqual({ view: "schedules", repository: "" })
+    const stats = { view: "stats", repository: "acme/shop" }
+    expect(lib.parseRoute(lib.routeHash(stats))).toEqual(stats)
+    const audit = { view: "audit", repository: "acme/shop", action: "shell" }
+    expect(lib.parseRoute(lib.routeHash(audit))).toEqual(audit)
+    expect(lib.parseRoute(lib.routeHash({ view: "audit", repository: "", action: "" }))).toEqual({ view: "audit", repository: "", action: "" })
+  })
+
   it("survives a malformed escape in the hash without throwing", () => {
     expect(lib.parseRoute("#/run/%E0%A4%A?job=%")).toMatchObject({ view: "run" })
   })

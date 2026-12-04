@@ -4,7 +4,7 @@ import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import type * as FileSystem from "effect/FileSystem"
 import type * as HttpClient from "effect/http/HttpClient"
-import type * as Option from "effect/Option"
+import * as Option from "effect/Option"
 import type * as Path from "effect/Path"
 import type * as Process from "effect/process"
 import type * as Redacted from "effect/Redacted"
@@ -22,13 +22,13 @@ type PlanPipelineType = typeof import("@cf-ci/plan").PlanPipeline.Type
  * them. `describe` and `decodePlan` agree on every derived field (`needs`
  * especially): the round-trip test proves it.
  *
- * Deviations from `docs/reference/sketch.ts`, all load-bearing for real
+ * Deviations from `docs/design/reference/sketch.ts`, all load-bearing for real
  * implementation:
  * - `ExprType` is a real module-local symbol (the sketch's `declare const`
  *   has no runtime value, but the `ExprOf` Proxy must compare keys at run
  *   time). Types are unchanged.
  * - `JobScope` also carries the current job id, a deterministic step-name
- *   allocator, and the program registry. `PipelineScope` also carries the
+ *   allocator, the parallel-group allocator, and the program registry. `PipelineScope` also carries the
  *   pipeline name and the program registry. Both are still provided only by
  *   `describe` and the in-sandbox program host.
  * - `Step.run` input values and `ArtifactGet.from` are included in `needs`
@@ -166,6 +166,8 @@ export class JobScope extends Context.Service<JobScope, {
   readonly name: (hint: string) => string
   readonly job: NodeId
   readonly programs: Map<string, ProgramRecord>
+  /** Fresh-group allocation for `Step.parallel`: one group per call, unique within the job. */
+  readonly groups: { next: number; depth: number; current: number | undefined }
 }>()("@ci/JobScope") {}
 /** Reads files named by `Repository.make({ reads })`. Other files are not on the evaluator's disk. */
 export class PlanFiles extends Context.Service<PlanFiles, {
@@ -179,6 +181,7 @@ export interface JobContextService {
   readonly attempt: number
   readonly deploymentId: Option.Option<number>
   readonly secret: (name: string) => Effect.Effect<Redacted.Redacted<string>, SecretUnavailable>
+  readonly oidcToken: (audience: string) => Effect.Effect<string, OidcUnavailable>
   readonly annotate: (a: {
     readonly level: "notice" | "warning" | "failure"
     readonly file: string
@@ -189,6 +192,11 @@ export interface JobContextService {
 }
 export class JobContext extends Context.Service<JobContext, JobContextService>()("@ci/JobContext") {}
 export class SecretUnavailable extends Schema.TaggedError<SecretUnavailable>()("SecretUnavailable", { name: Schema.String }) {}
+export class OidcUnavailable extends Schema.TaggedError<OidcUnavailable>()("OidcUnavailable", { reason: Schema.String }) {
+  override get message(): string {
+    return this.reason
+  }
+}
 
 export type StepServices =
   | JobContext
@@ -211,13 +219,23 @@ interface StepOptions {
   readonly cwd?: string
 }
 
-/** A registered step program: everything the program host needs beyond the plan. */
-export interface ProgramRecord {
-  readonly kind: "run" | "compute"
-  readonly execute: (input: { readonly [key: string]: unknown }) => Effect.Effect<unknown, unknown, StepServices | ComputeServices>
-  readonly successSchema: Schema.Constraint
-  readonly errorSchema: Schema.Constraint
-}
+/**
+ * A registered step program: everything the program host needs beyond the plan. The kind is what the host may
+ * provide: a `run` gets the sandbox's services, a `compute` only `ComputeServices` (no disk, no processes).
+ */
+export type ProgramRecord =
+  | {
+    readonly kind: "run"
+    readonly execute: (input: { readonly [key: string]: unknown }) => Effect.Effect<unknown, unknown, StepServices>
+    readonly successSchema: Schema.Constraint
+    readonly errorSchema: Schema.Constraint
+  }
+  | {
+    readonly kind: "compute"
+    readonly execute: (input: { readonly [key: string]: unknown }) => Effect.Effect<unknown, unknown, ComputeServices>
+    readonly successSchema: Schema.Constraint
+    readonly errorSchema: Schema.Constraint
+  }
 
 const sanitizeLocal = (hint: string): string => {
   const cleaned = hint.replace(/[^A-Za-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 48)
@@ -242,6 +260,12 @@ export const Step: {
   sh(script: TemplateStringsArray, ...args: ReadonlyArray<Text>): Steps
   exec(argv: ReadonlyArray<Text>, options?: StepOptions): Steps
   summary(markdown: In<string>): Steps
+  /**
+   * Steps that run at once on the same machine. Each keeps its own step id, log and outcome;
+   * `when` is judged at the group's start, and outputs of a step in the group are usable only
+   * after the group. No nesting.
+   */
+  parallel(...steps: ReadonlyArray<Steps<unknown>>): Steps<void>
   /**
    * An Effect program, run inside the job's sandbox by the program host. Everything it needs from
    * earlier steps comes through `input`; closures over plan-time constants are fine because the host
@@ -283,6 +307,28 @@ export const Step: {
       const scope = yield* JobScope
       const id = `${scope.job}/${scope.name("summary")}` as NodeId
       yield* scope.add({ _tag: "Summary", id, markdown: toNode(markdown), when: trueNode })
+    }),
+  parallel: (...steps) =>
+    Effect.gen(function* () {
+      const scope = yield* JobScope
+      if (scope.groups.depth > 0) {
+        return yield* Effect.fail(
+          new PlanInvalid({ problems: [{ file: "plan", line: 0, message: "Step.parallel cannot be nested" }] }),
+        )
+      }
+      const group = scope.groups.next
+      scope.groups.next = group + 1
+      scope.groups.depth += 1
+      const previous = scope.groups.current
+      scope.groups.current = group
+      try {
+        for (const child of steps) {
+          yield* child
+        }
+      } finally {
+        scope.groups.depth -= 1
+        scope.groups.current = previous
+      }
     }),
   run: <const I extends Record<string, unknown>, S extends Schema.Constraint = typeof Schema.Void, E extends Schema.Constraint = typeof Schema.Never>(
     name: string,
@@ -351,6 +397,14 @@ export interface CacheSpec {
 }
 export const Cache = {
   make: (name: string, o: Omit<CacheSpec, "name">): CacheSpec => ({ name, key: o.key, restore: [...o.restore], paths: [...o.paths] }),
+}
+
+export interface DiskSpec {
+  readonly name: string
+  readonly path: string
+}
+export const Disk = {
+  make: (name: string, o: { readonly path: string }): DiskSpec => ({ name, path: o.path }),
 }
 
 export type ImageSpec = PlanJobType["image"]
@@ -442,6 +496,9 @@ interface JobBase {
   readonly checkout?: false | { readonly depth?: number; readonly ref?: In<string> }
   readonly services?: ReadonlyArray<ServiceSpec>
   readonly caches?: ReadonlyArray<CacheSpec>
+  readonly disks?: ReadonlyArray<DiskSpec>
+  /** JUnit report globs the runner reads after the job to time the suite. */
+  readonly junit?: ReadonlyArray<string>
   readonly secrets?: Readonly<Record<string, SecretSpec>>
   readonly env?: Readonly<Record<string, In<string>>>
   readonly network?: NetworkSpec
@@ -449,14 +506,24 @@ interface JobBase {
   readonly privileged?: boolean
   readonly nestedContainers?: boolean
   readonly continueOnError?: boolean
+  /**
+   * Steps keep fsync. By default they skip it: the machine's disk is thrown away after the job, and skipping it made
+   * 2,000 SQLite commits 9x faster. Set this when a step tests what survives a crash.
+   */
+  readonly durableWrites?: boolean
+  readonly workspaceInMemory?: boolean
+  readonly tmpInMemory?: boolean
+  readonly previewPort?: number
   readonly timeout?: Duration.Input
   readonly remoteCache?: ReadonlyArray<"turbo">
+  readonly cache?: "read-write" | "read" | "write" | "none"
 }
 export interface JobOptions extends JobBase {
   /** Grants this environment's secrets and gates, without making a GitHub deployment. */
   readonly environment?: string
   readonly reuse?: Expr<string>
   readonly base?: BaseSpec
+  readonly holdOnFailure?: Duration.Input
   readonly retry?: {
     readonly times: number
     readonly on?: ReadonlyArray<"infrastructure" | "failure" | (string & {})>
@@ -468,7 +535,7 @@ export interface OnceOptions extends JobBase {
   readonly lock: In<string>
   readonly environment?: string
   readonly requires?: ReadonlyArray<string>
-  readonly url?: Expr<string>
+  readonly url?: In<string>
   readonly retry?: never
   readonly reuse?: never
   readonly base?: never
@@ -479,8 +546,26 @@ export interface MatrixOptions<A> extends Omit<JobOptions, "retry"> {
   readonly key: (element: ExprOf<A>) => Expr<string>
   /** Upper bound. More elements fail the job: the plan's worst case is reviewable. */
   readonly max: number
+  /** How many run at once. Default: all of them. */
   readonly concurrency?: number
   readonly failFast?: boolean
+}
+/** A matrix over file shards, without writing `over`/`key` by hand. `max` defaults to `shards`: never more shards than asked for. */
+export interface SplitOptions extends Omit<MatrixOptions<{ readonly index: number; readonly files: ReadonlyArray<string> }>, "over" | "key" | "max"> {
+  /** Upper bound. Default: `shards`. More shards fail the job: the plan's worst case is reviewable. */
+  readonly max?: number
+  /** How many shards to split into, 1..256. */
+  readonly shards: number
+  /** Test files to shard, as commit paths. */
+  readonly files: ReadonlyArray<string>
+  /** JUnit report globs, read after the job to time the suite. */
+  readonly junit: ReadonlyArray<string>
+  /**
+   * Every shard asks for the next batch of files until the queue is empty, instead of running a fixed slice: a
+   * machine that starts late or runs fast takes the work a slow one has not reached. Batches hold about 15 s of
+   * tests (longest first), so the tail is short. The job's steps run once per batch, so setup belongs in `base`.
+   */
+  readonly dynamic?: boolean
 }
 type Jobs<A> = Effect.Effect<A, PlanInvalid, PipelineScope | PlanFiles>
 
@@ -608,6 +693,49 @@ const restartableOf = (retry: JobOptions["retry"], backoffMillis: number): PlanJ
   }
 }
 
+const DISK_NAME = /^[a-z0-9][a-z0-9-]{0,62}$/
+
+const isDiskPath = (path: string): boolean => {
+  if (!path.startsWith("/") || path === "/" || path.endsWith("/")) return false
+  return path.split("/").slice(1).every((part) => part !== "" && part !== "." && part !== "..")
+}
+
+/**
+ * Two jobs must never write each other's folder, and a job must never write
+ * its own folder twice: names are unique, and no path is equal to, inside,
+ * or above another's.
+ */
+const checkDisks = (
+  jobId: string,
+  disks: ReadonlyArray<DiskSpec> | undefined,
+  source: { readonly file: string; readonly line: number },
+): Effect.Effect<void, PlanInvalid> => {
+  const list = disks ?? []
+  const problems: Array<string> = []
+  const seen = new Set<string>()
+  for (const disk of list) {
+    if (!DISK_NAME.test(disk.name)) {
+      problems.push(`job "${jobId}" disk name "${disk.name}" must match [a-z0-9-], up to 63 characters`)
+    } else if (seen.has(disk.name)) {
+      problems.push(`job "${jobId}" has duplicate disk "${disk.name}"`)
+    } else {
+      seen.add(disk.name)
+    }
+    if (!isDiskPath(disk.path)) {
+      problems.push(`job "${jobId}" disk "${disk.name}" path "${disk.path}" must be absolute and normalized (no "..", no trailing "/", not "/")`)
+    }
+  }
+  for (const [i, first] of list.entries()) {
+    for (const second of list.slice(i + 1)) {
+      if (first.path === second.path || second.path.startsWith(`${first.path}/`) || first.path.startsWith(`${second.path}/`)) {
+        problems.push(`job "${jobId}" disks "${first.name}" and "${second.name}" overlap at "${first.path}" and "${second.path}"`)
+      }
+    }
+  }
+  if (problems.length === 0) return Effect.void
+  return Effect.fail(new PlanInvalid({ problems: problems.map((message) => ({ ...source, message })) }))
+}
+
 interface AssembledParts {
   readonly jobId: NodeId
   readonly when: ExprNode
@@ -619,6 +747,8 @@ interface AssembledParts {
   readonly checkout: PlanJobType["checkout"]
   readonly services: Array<PlanJobType["services"][number]>
   readonly caches: Array<PlanJobType["caches"][number]>
+  readonly disks: Array<PlanJobType["disks"][number]>
+  readonly junit: Array<string>
   readonly secrets: Array<SecretSpec>
   readonly env: Record<string, ExprNode>
   readonly reuse: Expr<string> | undefined
@@ -626,11 +756,16 @@ interface AssembledParts {
   readonly baseKey: ExprNode | undefined
   readonly baseSteps: Array<PlanStepType>
   readonly remoteCache: Array<"turbo">
+  readonly cache: "read-write" | "read" | "write" | "none"
   readonly network: NetworkSpec
   readonly github: PlanJobType["github"]
   readonly privileged: boolean
   readonly nestedContainers: boolean
   readonly continueOnError: boolean
+  readonly durableWrites: boolean
+  readonly workspaceInMemory: boolean
+  readonly tmpInMemory: boolean | undefined
+  readonly previewPort: number | undefined
   readonly timeoutMillis: number
   readonly steps: Array<PlanStepType>
   readonly matrix: PlanJobType["matrix"]
@@ -653,7 +788,7 @@ const collectParts = (
     readonly lock?: In<string> | undefined
     readonly environment?: string | undefined
     readonly requires?: ReadonlyArray<string> | undefined
-    readonly url?: Expr<string> | undefined
+    readonly url?: In<string> | undefined
   },
   timeoutMillis: number,
 ): { readonly parts: AssembledParts; readonly needs: Array<NodeId> } => {
@@ -669,7 +804,7 @@ const collectParts = (
     exprs.push(toNode(base.checkout.ref))
   }
   if (opts.lock !== undefined) exprs.push(toNode(opts.lock))
-  if (opts.url !== undefined) exprs.push(opts.url.node)
+  if (opts.url !== undefined) exprs.push(toNode(opts.url))
   for (const cache of base.caches ?? []) exprs.push(cache.key.node)
   exprs.push(...Object.values(env))
   if (reuse !== undefined) exprs.push(reuse.node)
@@ -707,6 +842,8 @@ const collectParts = (
         },
       services: (base.services ?? []).map((s) => ({ ...s, env: { ...s.env }, command: [...s.command] })),
       caches: (base.caches ?? []).map((c) => ({ name: c.name, key: c.key.node, restore: [...c.restore], paths: [...c.paths] })),
+      disks: (base.disks ?? []).map((d) => ({ name: d.name, path: d.path })),
+      junit: [...(base.junit ?? [])],
       secrets: Object.values(base.secrets ?? {}),
       env,
       reuse,
@@ -714,11 +851,16 @@ const collectParts = (
       baseKey,
       baseSteps: opts.baseSteps,
       remoteCache: [...(base.remoteCache ?? [])],
+      cache: base.cache ?? "read-write",
       network: base.network ?? Network.none,
       github: { ...(base.github ?? {}) },
       privileged: base.privileged ?? false,
       nestedContainers: base.nestedContainers ?? false,
       continueOnError: base.continueOnError ?? false,
+      durableWrites: base.durableWrites ?? false,
+      workspaceInMemory: base.workspaceInMemory ?? false,
+      tmpInMemory: base.tmpInMemory,
+      previewPort: base.previewPort,
       timeoutMillis,
       steps: opts.steps,
       matrix: opts.matrix === undefined
@@ -727,7 +869,7 @@ const collectParts = (
       lock: opts.lock === undefined ? undefined : toNode(opts.lock),
       environment: opts.environment,
       requires: [...(opts.requires ?? [])],
-      url: opts.url?.node,
+      url: opts.url === undefined ? undefined : toNode(opts.url),
     },
     needs: [...needs].sort() as Array<NodeId>,
   }
@@ -739,10 +881,12 @@ const makeJobScope = (
   programs: Map<string, ProgramRecord>,
   steps: Array<PlanStepType>,
   prefix: string,
+  groups: { next: number; depth: number; current: number | undefined },
 ) => {
   const service = {
     job: jobId,
     programs,
+    groups,
     name: (hint: string): string => {
       const base = sanitizeLocal(`${prefix}${hint}`)
       let candidate = base
@@ -755,7 +899,8 @@ const makeJobScope = (
       return candidate
     },
     add: (step: PlanStepType): Effect.Effect<void> => Effect.sync(() => {
-      steps.push(step)
+      // Every step added while a `Step.parallel` runs joins that group.
+      steps.push(groups.current === undefined ? step : { ...step, group: groups.current })
     }),
   }
   return service
@@ -768,11 +913,12 @@ const runStepsWith = <A>(
   programs: Map<string, ProgramRecord>,
   prefix: string,
   into: Array<PlanStepType>,
+  groups: { next: number; depth: number; current: number | undefined },
 ): Effect.Effect<A, PlanInvalid, PlanFiles> =>
   Effect.gen(function* () {
     const files = yield* PlanFiles
     return yield* steps.pipe(
-      Effect.provideService(JobScope, makeJobScope(jobId, used, programs, into, prefix)),
+      Effect.provideService(JobScope, makeJobScope(jobId, used, programs, into, prefix, groups)),
       Effect.provideService(PlanFiles, files),
     )
   })
@@ -801,6 +947,17 @@ export const Job: {
   ): Jobs<JobRef<ExprOf<S["Type"]>>>
   /** Only for dynamic lists. For a static list use `Effect.forEach` over `Job.make`. */
   matrix<A, Out = void>(name: string, options: MatrixOptions<A>, steps: (element: ExprOf<A>) => Steps<Out>): Jobs<MatrixRef<Out>>
+  /**
+   * Sharded tests: a matrix over `Split(FilesList(files), shards, jobId)`, one shard per job, keyed by
+   * shard index. `shard.files` is the shard's files joined by single spaces, for a shell. The `junit`
+   * reports are read after the job (pass or fail) to time the files for the next run. With `dynamic`,
+   * shards take the files in batches from one queue until it is empty.
+   */
+  split<Out = void>(
+    name: string,
+    options: SplitOptions,
+    steps: (shard: { readonly index: ExprOf<number>; readonly files: ExprOf<string> }) => Steps<Out>,
+  ): Jobs<MatrixRef<Out>>
 } = {
   make: <Out = void>(name: string, options: JobOptions, steps: Steps<Out>): Jobs<JobRef<Out>> => {
     const source = captureSource()
@@ -819,14 +976,19 @@ export const Job: {
       }
       const jobId = `${scope.pipeline}/${name}` as NodeId
       const used = new Set<string>()
+      const groups = { next: 1, depth: 0, current: undefined as number | undefined }
       const timeoutMillis = yield* millisOf(options.timeout ?? "10 minutes", `job "${jobId}" timeout`)
       const backoffMillis = yield* millisOf(options.retry?.backoff ?? "30 seconds", `job "${jobId}" backoff`)
+      const holdOnFailureMillis = options.holdOnFailure === undefined
+        ? undefined
+        : yield* millisOf(options.holdOnFailure, `job "${jobId}" holdOnFailure`)
+      yield* checkDisks(jobId, options.disks, source)
       const baseSteps: Array<PlanStepType> = []
       if (options.base !== undefined) {
-        yield* runStepsWith(options.base.steps, jobId, used, scope.programs, "base-", baseSteps)
+        yield* runStepsWith(options.base.steps, jobId, used, scope.programs, "base-", baseSteps, groups)
       }
       const mainSteps: Array<PlanStepType> = []
-      const out = yield* runStepsWith(steps, jobId, used, scope.programs, "", mainSteps)
+      const out = yield* runStepsWith(steps, jobId, used, scope.programs, "", mainSteps, groups)
       const { parts, needs } = collectParts(jobId, options, {
         when: options.when,
         reuse: options.reuse,
@@ -850,6 +1012,7 @@ export const Job: {
           : {}),
         ...(parts.reuse !== undefined ? { reuse: { key: parts.reuse.node } } : {}),
         remoteCache: parts.remoteCache,
+        cache: parts.cache,
         host: "sandbox",
         nestedContainers: parts.nestedContainers,
         pool: parts.pool,
@@ -859,12 +1022,20 @@ export const Job: {
         checkout: parts.checkout,
         services: parts.services,
         caches: parts.caches,
+        disks: parts.disks,
+        junit: parts.junit,
         secrets: parts.secrets,
         env: parts.env,
         network: parts.network,
         github: parts.github,
         privileged: parts.privileged,
         continueOnError: parts.continueOnError,
+        // Only when set, so a plan without it keeps its digest.
+        ...(parts.durableWrites ? { durableWrites: true } : {}),
+        ...(parts.workspaceInMemory ? { workspaceInMemory: true } : {}),
+        ...(parts.tmpInMemory !== undefined ? { tmpInMemory: parts.tmpInMemory } : {}),
+        ...(holdOnFailureMillis !== undefined ? { holdOnFailureMillis } : {}),
+        ...(parts.previewPort !== undefined ? { previewPort: parts.previewPort } : {}),
         timeoutMillis: parts.timeoutMillis,
         steps: mainSteps,
         source,
@@ -879,9 +1050,11 @@ export const Job: {
       const scope = yield* PipelineScope
       const jobId = `${scope.pipeline}/${name}` as NodeId
       const used = new Set<string>()
+      const groups = { next: 1, depth: 0, current: undefined as number | undefined }
       const timeoutMillis = yield* millisOf(options.timeout ?? "10 minutes", `job "${jobId}" timeout`)
+      yield* checkDisks(jobId, options.disks, source)
       const mainSteps: Array<PlanStepType> = []
-      const out = yield* runStepsWith(steps, jobId, used, scope.programs, "", mainSteps)
+      const out = yield* runStepsWith(steps, jobId, used, scope.programs, "", mainSteps, groups)
       const { parts, needs } = collectParts(jobId, options, {
         when: options.when,
         steps: mainSteps,
@@ -903,6 +1076,7 @@ export const Job: {
         needs,
         when: parts.when,
         remoteCache: parts.remoteCache,
+        cache: parts.cache,
         host: "sandbox",
         nestedContainers: parts.nestedContainers,
         pool: parts.pool,
@@ -912,12 +1086,19 @@ export const Job: {
         checkout: parts.checkout,
         services: parts.services,
         caches: parts.caches,
+        disks: parts.disks,
+        junit: parts.junit,
         secrets: parts.secrets,
         env: parts.env,
         network: parts.network,
         github: parts.github,
         privileged: parts.privileged,
         continueOnError: parts.continueOnError,
+        // Only when set, so a plan without it keeps its digest.
+        ...(parts.durableWrites ? { durableWrites: true } : {}),
+        ...(parts.workspaceInMemory ? { workspaceInMemory: true } : {}),
+        ...(parts.tmpInMemory !== undefined ? { tmpInMemory: parts.tmpInMemory } : {}),
+        ...(parts.previewPort !== undefined ? { previewPort: parts.previewPort } : {}),
         timeoutMillis: parts.timeoutMillis,
         steps: mainSteps,
         source,
@@ -970,7 +1151,10 @@ export const Job: {
         checkout: { _tag: "None" },
         services: [],
         remoteCache: [],
+        cache: "none",
         caches: [],
+        disks: [],
+        junit: [],
         secrets: [],
         env: {},
         network: options.network ?? Network.none,
@@ -1010,8 +1194,13 @@ export const Job: {
       const scope = yield* PipelineScope
       const jobId = `${scope.pipeline}/${name}` as NodeId
       const used = new Set<string>()
+      const groups = { next: 1, depth: 0, current: undefined as number | undefined }
       const timeoutMillis = yield* millisOf(options.timeout ?? "10 minutes", `job "${jobId}" timeout`)
       const backoffMillis = yield* millisOf(options.retry?.backoff ?? "30 seconds", `job "${jobId}" backoff`)
+      const holdOnFailureMillis = options.holdOnFailure === undefined
+        ? undefined
+        : yield* millisOf(options.holdOnFailure, `job "${jobId}" holdOnFailure`)
+      yield* checkDisks(jobId, options.disks, source)
       const element = toExprOf<A>({ _tag: "Element" })
       const keyNode = options.key(element).node
       if (!containsElement(keyNode)) {
@@ -1029,10 +1218,10 @@ export const Job: {
       }
       const baseSteps: Array<PlanStepType> = []
       if (options.base !== undefined) {
-        yield* runStepsWith(options.base.steps, jobId, used, scope.programs, "base-", baseSteps)
+        yield* runStepsWith(options.base.steps, jobId, used, scope.programs, "base-", baseSteps, groups)
       }
       const mainSteps: Array<PlanStepType> = []
-      const out = yield* runStepsWith(steps(element), jobId, used, scope.programs, "", mainSteps)
+      const out = yield* runStepsWith(steps(element), jobId, used, scope.programs, "", mainSteps, groups)
       const { parts, needs } = collectParts(jobId, options, {
         when: options.when,
         reuse: options.reuse,
@@ -1050,7 +1239,7 @@ export const Job: {
           over: options.over.node,
           key: keyNode,
           max: options.max,
-          concurrency: options.concurrency ?? 1,
+          concurrency: options.concurrency ?? options.max,
           failFast: options.failFast ?? true,
         },
         ...(baseSteps.length > 0 || parts.baseKey !== undefined
@@ -1058,6 +1247,7 @@ export const Job: {
           : {}),
         ...(parts.reuse !== undefined ? { reuse: { key: parts.reuse.node } } : {}),
         remoteCache: parts.remoteCache,
+        cache: parts.cache,
         host: "sandbox",
         nestedContainers: parts.nestedContainers,
         pool: parts.pool,
@@ -1067,12 +1257,20 @@ export const Job: {
         checkout: parts.checkout,
         services: parts.services,
         caches: parts.caches,
+        disks: parts.disks,
+        junit: parts.junit,
         secrets: parts.secrets,
         env: parts.env,
         network: parts.network,
         github: parts.github,
         privileged: parts.privileged,
         continueOnError: parts.continueOnError,
+        // Only when set, so a plan without it keeps its digest.
+        ...(parts.durableWrites ? { durableWrites: true } : {}),
+        ...(parts.workspaceInMemory ? { workspaceInMemory: true } : {}),
+        ...(parts.tmpInMemory !== undefined ? { tmpInMemory: parts.tmpInMemory } : {}),
+        ...(holdOnFailureMillis !== undefined ? { holdOnFailureMillis } : {}),
+        ...(parts.previewPort !== undefined ? { previewPort: parts.previewPort } : {}),
         timeoutMillis: parts.timeoutMillis,
         steps: mainSteps,
         source,
@@ -1088,6 +1286,45 @@ export const Job: {
         }
       }
       return { id: jobId, status: makeExpr<JobStatus>({ _tag: "Status", job: jobId }), all }
+    })
+  },
+  split: <Out = void>(
+    name: string,
+    options: SplitOptions,
+    steps: (shard: { readonly index: ExprOf<number>; readonly files: ExprOf<string> }) => Steps<Out>,
+  ): Jobs<MatrixRef<Out>> => {
+    const source = captureSource()
+    return Effect.gen(function* () {
+      const scope = yield* PipelineScope
+      const jobId = `${scope.pipeline}/${name}` as NodeId
+      if (!Number.isInteger(options.shards) || options.shards < 1 || options.shards > 256) {
+        return yield* Effect.fail(
+          new PlanInvalid({ problems: [{ ...source, message: `job "${jobId}" split shards ${options.shards} is outside 1..256` }] }),
+        )
+      }
+      const over: ExprNode = {
+        _tag: "Split",
+        files: { _tag: "FilesList", globs: [...options.files] },
+        shards: options.shards,
+        suite: jobId,
+        ...(options.dynamic === true ? { dynamic: true } : {}),
+      }
+      const element = toExprOf<{ readonly index: number; readonly files: ReadonlyArray<string> }>({ _tag: "Element" })
+      // The shard index is a number; the key is its text. The files join with single spaces, for a shell.
+      const keyNode = Expr.text`${element.index}`.node
+      const shard = {
+        index: element.index,
+        files: makeExpr<string>(opNode("join", [element.files.node, { _tag: "Literal", value: " " }])),
+      }
+      const matrixOptions: MatrixOptions<{ readonly index: number; readonly files: ReadonlyArray<string> }> = {
+        ...options,
+        over: makeExpr<ReadonlyArray<{ readonly index: number; readonly files: ReadonlyArray<string> }>>(over),
+        key: () => makeExpr<string>(keyNode),
+        max: options.max ?? options.shards,
+        // A queue is drained by whoever is free: one failing batch must not cancel the shards still reporting the rest.
+        ...(options.dynamic === true && options.failFast === undefined ? { failFast: false } : {}),
+      }
+      return yield* Job.matrix(name, matrixOptions, () => steps(shard))
     })
   },
 }
@@ -1108,7 +1345,7 @@ const containsElement = (root: ExprNode): boolean => {
 // ════════════════════════════════════════════════════════════════════════════
 
 export interface Event {
-  readonly kind: Expr<"pull_request" | "push" | "schedule" | "manual" | "deployment" | "webhook" | "pipeline">
+  readonly kind: Expr<"pull_request" | "push" | "schedule" | "manual" | "deployment" | "webhook" | "pipeline" | "merge_group">
   readonly sha: Expr<string>
   readonly baseSha: Expr<string>
   readonly ref: Expr<string>
@@ -1150,6 +1387,7 @@ export const Trigger: {
   deployment(o: { readonly environments: ReadonlyArray<string> }): PlanTriggerType
   webhook(name: string, o: { readonly body: Schema.Constraint }): PlanTriggerType
   pipeline(p: Pipeline, o?: { readonly conclusions?: ReadonlyArray<string> }): PlanTriggerType
+  mergeGroup(o?: { readonly branches?: ReadonlyArray<string> }): PlanTriggerType
 } = {
   pullRequest: (o) => ({
     _tag: "PullRequest",
@@ -1170,6 +1408,7 @@ export const Trigger: {
   deployment: (o) => ({ _tag: "Deployment", environments: [...o.environments] }),
   webhook: (name) => ({ _tag: "Webhook", name }),
   pipeline: (p, o) => ({ _tag: "Pipeline", name: p.name, conclusions: [...(o?.conclusions ?? [])] }),
+  mergeGroup: (o) => ({ _tag: "MergeGroup", branches: [...(o?.branches ?? [])] }),
 }
 
 type InputExprs<F extends Schema.Struct.Fields> = { readonly [K in keyof F]: Expr<F[K]["Type"]> }
@@ -1234,6 +1473,20 @@ export const Repository = {
 // describe
 // ════════════════════════════════════════════════════════════════════════════
 
+/** JSON Schema does not record a decoding default, and the control plane cannot run one: it is computed here, once. */
+const withDefaults = (schema: Schema.JsonObject, fields: Schema.Struct.Fields): Schema.JsonObject => {
+  const properties = { ...(schema["properties"] as Record<string, Schema.JsonObject> | undefined) }
+  for (const [name, field] of Object.entries(fields)) {
+    const one = Schema.Struct({ [name]: field }) as unknown as Schema.Codec<Record<string, unknown>, unknown>
+    const decoded = Schema.decodeUnknownOption(one)({})
+    if (Option.isNone(decoded) || decoded.value[name] === undefined) continue
+    const encoded = Schema.encodeUnknownOption(one)(decoded.value)
+    const value = Option.isSome(encoded) ? (encoded.value as Record<string, Schema.Json>)[name] : undefined
+    if (value !== undefined && properties[name] !== undefined) properties[name] = { ...properties[name], default: value }
+  }
+  return { ...schema, properties }
+}
+
 const describePipeline = (
   pipeline: Pipeline,
   reads: ReadonlyArray<string>,
@@ -1288,7 +1541,7 @@ const describePipeline = (
     }
     const inputsSchema = pipeline.options.inputs === undefined
       ? {}
-      : yield* jsonSchemaOf(Schema.Struct(pipeline.options.inputs), `pipeline "${pipeline.name}" inputs`)
+      : withDefaults(yield* jsonSchemaOf(Schema.Struct(pipeline.options.inputs), `pipeline "${pipeline.name}" inputs`), pipeline.options.inputs)
     return {
       name: pipeline.name,
       on: [...pipeline.options.on],

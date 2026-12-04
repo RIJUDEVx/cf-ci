@@ -329,6 +329,54 @@ describe("decodePlan rejects hostile bytes", () => {
     }]
     await expectInvalid(encode({ ...p, pipelines }), "must only use event, inputs and files")
   })
+
+  it("rejects negative holdOnFailureMillis", async () => {
+    await expectInvalid(encode(plan([job("check/b", { extra: { holdOnFailureMillis: -1 } })])), "holdOnFailureMillis")
+  })
+
+  it("rejects holdOnFailureMillis above 1 hour", async () => {
+    await expectInvalid(encode(plan([job("check/b", { extra: { holdOnFailureMillis: 3_600_001 } })])), "holdOnFailureMillis")
+  })
+
+  it("rejects holdOnFailureMillis on an isolate job", async () => {
+    const j = job("check/brain", {
+      steps: [programStep("check/brain/main")],
+      extra: { host: "isolate", holdOnFailureMillis: 60_000 },
+    })
+    await expectInvalid(encode(plan([j])), "must not set holdOnFailureMillis")
+  })
+
+  it("rejects previewPort outside 1..65535", async () => {
+    await expectInvalid(encode(plan([job("check/b", { extra: { previewPort: 0 } })])), "previewPort")
+    await expectInvalid(encode(plan([job("check/b", { extra: { previewPort: 65536 } })])), "previewPort")
+  })
+
+  it("rejects previewPort on an isolate job", async () => {
+    const j = job("check/brain", {
+      steps: [programStep("check/brain/main")],
+      extra: { host: "isolate", previewPort: 3000 },
+    })
+    await expectInvalid(encode(plan([j])), "must not set previewPort")
+  })
+
+  it("decodes MergeGroup triggers and preserves digest when new optional job fields are omitted", async () => {
+    const base = plan([job("check/build")]) as {
+      pipelines: Array<Record<string, unknown>>
+    } & Record<string, unknown>
+    const decodedWithoutNew = await Effect.runPromise(decodePlan(encode(base)))
+    const decodedAgain = await Effect.runPromise(decodePlan(textEncoder.encode(canonicalJson(decodedWithoutNew.plan))))
+    expect(decodedAgain.digest).toBe(decodedWithoutNew.digest)
+
+    const withMergeGroup = {
+      ...base,
+      pipelines: [{
+        ...base.pipelines[0],
+        on: [{ _tag: "MergeGroup", branches: ["main"] }],
+      }],
+    }
+    const decodedMg = await Effect.runPromise(decodePlan(encode(withMergeGroup)))
+    expect(decodedMg.plan.pipelines[0]?.on).toEqual([{ _tag: "MergeGroup", branches: ["main"] }])
+  })
 })
 
 describe("canonicalJson and sha256Hex", () => {

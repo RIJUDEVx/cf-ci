@@ -22,6 +22,10 @@ export class GitProxyUpstream extends Schema.TaggedError<GitProxyUpstream>()("Gi
   reason: Schema.String,
 }) {}
 
+export class GitProxyTooLarge extends Schema.TaggedError<GitProxyTooLarge>()("GitProxyTooLarge", {
+  bytes: Schema.Number,
+}) {}
+
 export interface LeaseGrant {
   readonly owner: string
   readonly repo: string
@@ -143,4 +147,92 @@ export const gitProxy = <E>(input: {
     }
     const body = Stream.toReadableStream(response.stream)
     return new Response(body, { status: response.status, headers: outHeaders })
+  })
+
+/** 64 MiB: as much as one Durable Object can hold while it hands the pack on to R2. */
+export const PACK_MAX_BYTES = 64 * 1024 * 1024
+
+const MAGIC = new TextEncoder().encode("PACK")
+
+/** The v0 packet-line body of a fetch of one commit: no `thin-pack`, because we send no `have`, so the pack stands alone. */
+const uploadPackBody = (sha: string, depth: number): string => {
+  const packet = (text: string): string => (text.length + 4).toString(16).padStart(4, "0") + text
+  return `${packet(`want ${sha} ofs-delta\n`)}${depth > 0 ? packet(`deepen ${depth}\n`) : ""}0000${packet("done\n")}`
+}
+
+/**
+ * The pack out of a v0 `git-upload-pack` reply: the shallow lines and the acknowledgement are packet-lines, and the
+ * pack begins at the `PACK` magic after them. A reply with no pack is an error, never an empty pack.
+ */
+const splitPackReply = (bytes: Uint8Array): Uint8Array<ArrayBuffer> => {
+  let at = 0
+  while (at + 4 <= bytes.length && !MAGIC.every((byte, i) => bytes[at + i] === byte)) {
+    const field = String.fromCharCode(bytes[at]!, bytes[at + 1]!, bytes[at + 2]!, bytes[at + 3]!)
+    // A packet-line length is hex, so it can never start with the pack's magic; anything else ends the walk.
+    if (!/^[0-9a-f]{4}$/.test(field)) break
+    const length = Number.parseInt(field, 16)
+    // Flush, delimiter and response-end packets carry no payload; every step must move forward.
+    at += Math.max(4, length)
+  }
+  if (at + MAGIC.length > bytes.length) throw new GitProxyUpstream({ status: 502, reason: "the upload-pack reply held no pack" })
+  const pack = new Uint8Array(bytes.byteLength - at)
+  pack.set(bytes.subarray(at))
+  return pack
+}
+
+/** The whole reply, or `GitProxyTooLarge` as soon as it passes `maxBytes`. */
+const readReply = (response: Response, maxBytes: number): Effect.Effect<Uint8Array<ArrayBuffer>, GitProxyUpstream | GitProxyTooLarge> =>
+  Effect.tryPromise({
+    try: async () => {
+      const body = response.body
+      if (body === null) throw new GitProxyUpstream({ status: 502, reason: "upload-pack sent no body" })
+      const reader = body.getReader()
+      const parts: Array<Uint8Array> = []
+      let total = 0
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) break
+        total += value.byteLength
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined)
+          throw new GitProxyTooLarge({ bytes: total })
+        }
+        parts.push(value)
+      }
+      const out = new Uint8Array(total)
+      let at = 0
+      for (const part of parts) {
+        out.set(part, at)
+        at += part.byteLength
+      }
+      return out
+    },
+    catch: (error) => (error instanceof GitProxyTooLarge || error instanceof GitProxyUpstream ? error : new GitProxyUpstream({ status: 502, reason: "upload-pack reply could not be read" })),
+  })
+
+/**
+ * The pack for one commit, made on the server: the same endpoint and installation token the runner would have
+ * used, so a private repository's pack is made with a credential its machine never holds.
+ */
+export const fetchPack = <E>(input: {
+  readonly repository: string
+  readonly sha: string
+  readonly depth: number
+  readonly maxBytes?: number
+  readonly token: (contents: "read" | "write") => Effect.Effect<Redacted.Redacted<string>, E>
+}): Effect.Effect<Uint8Array<ArrayBuffer>, GitProxyRefused | GitProxyUpstream | GitProxyTooLarge, HttpClient.HttpClient> =>
+  Effect.gen(function*() {
+    const request = new Request(`https://cf-ci.internal/git/${input.repository}/git-upload-pack`, {
+      method: "POST",
+      headers: { "content-type": "application/x-git-upload-pack-request", accept: "application/x-git-upload-pack-result" },
+      body: uploadPackBody(input.sha, input.depth),
+    })
+    const grant = yield* parseLeaseGrant({ repository: input.repository, contents: "read" })
+    const response = yield* gitProxy({ request, grant, token: input.token })
+    if (response.status !== 200) return yield* new GitProxyUpstream({ status: 502, reason: `upload-pack answered ${response.status}` })
+    const bytes = yield* readReply(response, input.maxBytes ?? PACK_MAX_BYTES)
+    return yield* Effect.try({
+      try: () => splitPackReply(bytes),
+      catch: (error) => (error instanceof GitProxyUpstream ? error : new GitProxyUpstream({ status: 502, reason: "the upload-pack reply could not be split" })),
+    })
   })

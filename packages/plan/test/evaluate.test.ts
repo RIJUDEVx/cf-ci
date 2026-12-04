@@ -11,6 +11,7 @@ import type { ExprNode } from "../src/index.ts"
 const files: FilesOracle = {
   hash: (globs) => `hash:${globs.join(",")}`,
   changed: (globs) => globs.some((g) => g.includes("src")),
+  list: (globs) => globs.filter((g) => g.includes("src")).map((g) => `file:${g}`),
 }
 
 const baseEnv = (overrides?: Partial<EvaluateEnv>): EvaluateEnv => ({
@@ -19,6 +20,7 @@ const baseEnv = (overrides?: Partial<EvaluateEnv>): EvaluateEnv => ({
   outputs: () => undefined,
   statuses: () => undefined,
   files,
+  timings: () => ({}),
   ...overrides,
 })
 

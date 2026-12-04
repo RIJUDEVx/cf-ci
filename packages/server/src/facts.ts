@@ -2,7 +2,7 @@ import type { ExprNode, FilesOracle, PlanPipeline, PlanStep } from "@cf-ci/plan"
 
 type Pipeline = typeof PlanPipeline.Type
 /** Every answer about the commit's files a pipeline can ask for, computed once so a run never needs the tree. */
-export interface FileFacts { readonly hash: Readonly<Record<string, string>>; readonly changed: Readonly<Record<string, boolean>> }
+export interface FileFacts { readonly hash: Readonly<Record<string, string>>; readonly changed: Readonly<Record<string, boolean>>; readonly list: Readonly<Record<string, ReadonlyArray<string> | null>> }
 
 const stepExprs = (s: typeof PlanStep.Type): ReadonlyArray<ExprNode> => {
   switch (s._tag) {
@@ -26,10 +26,13 @@ export const jobExprs = (j: Pipeline["jobs"][number]): ReadonlyArray<ExprNode> =
 export const files = (p: Pipeline, oracle: FilesOracle): FileFacts => {
   const hash: Record<string, string> = {}
   const changed: Record<string, boolean> = {}
+  const list: Record<string, ReadonlyArray<string> | null> = {}
   const visit = (n: ExprNode): void => {
     switch (n._tag) {
       case "FilesHash": hash[JSON.stringify(n.globs)] ??= oracle.hash(n.globs); return
+      case "FilesList": list[JSON.stringify(n.globs)] ??= oracle.list(n.globs); return
       case "FilesChanged": changed[JSON.stringify([n.globs, n.except])] ??= oracle.changed(n.globs, n.except); return
+      case "Split": visit(n.files); return
       case "Get": visit(n.of); return
       case "Op": n.args.forEach(visit); return
       default: return
@@ -37,5 +40,5 @@ export const files = (p: Pipeline, oracle: FilesOracle): FileFacts => {
   }
   for (const j of p.jobs) jobExprs(j).forEach(visit)
   if (p.concurrency !== undefined) visit(p.concurrency.group)
-  return { hash, changed }
+  return { hash, changed, list }
 }

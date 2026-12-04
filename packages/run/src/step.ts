@@ -209,7 +209,7 @@ const readinessOf = (
   // Decision: explicit `when` replaces the default rule entirely, so it is
   // evaluated once all needs are terminal regardless of their statuses.
   // Absent (or a non-boolean) is false, hence skipped. Fail closed.
-  const verdict = asBool(safeEvaluate(ctx, job.when, toEvaluateEnv(plan, view, element, ctx.files, job)))
+  const verdict = asBool(safeEvaluate(ctx, job.when, toEvaluateEnv(plan, view, element, ctx.files, job, ctx.timings)))
   return verdict === true ? { proceed: true } : { proceed: false, wait: false }
 }
 
@@ -224,6 +224,7 @@ export const toEvaluateEnv = (
   element: Schema.Json | undefined,
   files: StepCtx["files"],
   job?: PlanJob,
+  timings: (suite: string) => Readonly<Record<string, number>> = () => ({}),
 ): EvaluateEnv => {
   const successes = (stepId: string): Array<Schema.Json> => {
     const vals: Array<Schema.Json> = []
@@ -272,6 +273,7 @@ export const toEvaluateEnv = (
     collect: (stepId) => successes(stepId),
     ...(element !== undefined ? { element } : {}),
     files,
+    timings,
   }
 }
 
@@ -282,6 +284,7 @@ interface Draft {
   phase: RunState["phase"]
   grants: RunState["grants"]
   planDigest: PlanDigest
+  runCancelled: boolean
   metas: Record<string, InstanceMeta>
   launchedAt: Record<string, number>
   commands: Array<Command>
@@ -293,6 +296,7 @@ const toDraft = (state: ExtendedRunState): Draft => ({
   phase: state.phase,
   grants: state.grants,
   planDigest: state.plan,
+  runCancelled: state.extra.runCancelled ?? false,
   metas: Object.fromEntries(
     Object.entries(state.extra.instances).map(([k, m]) => [k, { ...m, destroyed: { ...m.destroyed } }]),
   ),
@@ -403,6 +407,7 @@ const finishEntry = (
     lookupSince: undefined,
     lookupKey: undefined,
     pendingOutputs: undefined,
+    flakyFrom: undefined,
   })
   // The lock string was fixed when AcquireLock was emitted (meta.lockValue);
   // it is not re-evaluated here because needs are terminal and values cannot
@@ -412,6 +417,7 @@ const finishEntry = (
       _tag: "ReleaseLock",
       lock: meta.lockValue ?? "",
       holder: holderFor(state.id, entry.key),
+      instance: { ...entry.key },
     })
     setMeta(draft, entry.key, { ...metaOf(draft, entry.key), lockHeld: false })
   }
@@ -445,7 +451,7 @@ const advanceBlocked = (
 ): boolean => {
   const meta = metaOf(draft, entry.key)
   if (!meta.lookupDone && isRestartable(job) && job.reuse !== undefined) {
-    const reuseValue = safeEvaluate(ctx, job.reuse.key, toEvaluateEnv(plan, view, meta.element, ctx.files))
+    const reuseValue = safeEvaluate(ctx, job.reuse.key, toEvaluateEnv(plan, view, meta.element, ctx.files, undefined, ctx.timings))
     if (reuseValue._tag === "Value") {
       // Decision: an Absent reuse key fails open to running the job (reuse is
       // an optimization; running is always correct, just slower).
@@ -472,7 +478,7 @@ const advanceBlocked = (
   }
   if (job.effect._tag === "Once" && meta.lockHeld !== true) {
     const lockValue = asString(
-      safeEvaluate(ctx, job.effect.lock, toEvaluateEnv(plan, view, meta.element, ctx.files)),
+      safeEvaluate(ctx, job.effect.lock, toEvaluateEnv(plan, view, meta.element, ctx.files, undefined, ctx.timings)),
     )
     // Decision: an Absent (or empty/non-string) lock fails the job. Unlike
     // reuse, the lock guards run-once correctness, so fail closed.
@@ -486,6 +492,7 @@ const advanceBlocked = (
       _tag: "AcquireLock",
       lock: lockValue,
       holder: holderFor(state.id, entry.key),
+      instance: { ...entry.key },
     })
     draft.changed = true
     return false
@@ -544,6 +551,31 @@ const applyReport = (
   if (job.effect._tag === "Restartable") {
     const meta = metaOf(draft, entry.key)
     const tag = report.failure?.tag
+    // A flaky test is not a reason to wait long: same backoff, capped at 2 s. One per instance; after it, the
+    // ordinary failure retries below decide.
+    if (tag === "Flaky" && meta.flakyUsed < 1) {
+      if (attempt !== undefined) destroy(draft, entry.key, attempt)
+      const number = entry.state._tag === "Attempting" ? entry.state.number : meta.nextAttempt - 1
+      const failed = entry.state._tag === "Attempting" ? entry.state.attempt : attempt
+      entry.state = {
+        _tag: "Attempting",
+        attempt: attempt ?? attemptIdFor(state.id, entry.key.job, entry.key.key, number),
+        number,
+        state: { _tag: "Lost", reason: "retry-backoff", afterClaim: true },
+      }
+      // Re-read meta: destroy() above already marked this attempt.
+      const fresh = metaOf(draft, entry.key)
+      setMeta(draft, entry.key, {
+        ...fresh,
+        flakyUsed: 1,
+        // The retry reruns only the files that held a failing test; the server maps them from this attempt's JUnit.
+        flakyFrom: failed,
+        retryAt: now + Math.min(job.effect.backoffMillis, 2_000),
+        pendingOutputs: { ...report.outputs },
+      })
+      draft.changed = true
+      return
+    }
     const tagMatch =
       job.effect.retryTags.length === 0 || (tag !== undefined && job.effect.retryTags.includes(tag))
     if (tagMatch && meta.failuresUsed < job.effect.failureRetries) {
@@ -560,6 +592,8 @@ const applyReport = (
       setMeta(draft, entry.key, {
         ...fresh,
         failuresUsed: fresh.failuresUsed + 1,
+        // An ordinary failure retry is not a flaky one: it reruns the whole shard.
+        flakyFrom: undefined,
         retryAt: now + job.effect.backoffMillis,
         pendingOutputs: { ...report.outputs },
       })
@@ -580,8 +614,18 @@ const applyLaunchFailed = (
   job: PlanJob,
   attempt: string,
   kind: string,
+  waitMillis?: number,
 ): void => {
   const meta = metaOf(draft, entry.key)
+  if (kind === "full") {
+    // Other jobs end sooner or later, so this one waits as long as that takes. No machine was asked for, so the same
+    // attempt is launched again: hours of waiting leave nothing behind. A cancel ends the wait. The Hub owns the
+    // order; `waitMillis` is only the fallback for an offer it lost.
+    setMeta(draft, entry.key, { ...metaOf(draft, entry.key), launchFailSince: undefined, retryAt: now + (waitMillis ?? LAUNCH_BACKOFF_MILLIS) })
+    if (entry.state._tag === "Attempting") entry.state = { _tag: "Attempting", attempt: entry.state.attempt, number: entry.state.number, state: { _tag: "Lost", reason: kind, afterClaim: false } }
+    draft.changed = true
+    return
+  }
   // A failed launch may still have started a machine (lost reply). It is destroyed, and the retry is a new attempt
   // id: the old one is no longer current, so a late claim from it is refused before any user code starts.
   // Not counted as an infrastructure retry; bounded by ten minutes from the first failure since the last claim.
@@ -592,7 +636,11 @@ const applyLaunchFailed = (
       finishEntry(draft, plan, state, entry, meta.cancelAt === undefined ? "failure" : "cancelled", { ...(meta.pendingOutputs ?? {}) }, attempt as AttemptId, undefined)
       return
     }
-    const backoff = Math.max(LAUNCH_BACKOFF_MILLIS, job.effect._tag === "Restartable" ? job.effect.backoffMillis : 0)
+    // The job's own backoff (30 s by default) is for re-running a job that failed. A launch that could not start yet
+    // (a workspace being saved, a toolchain being built) asks again soon; only a rate limit waits as long as the job says.
+    // A queued capacity wait uses its fallback instead: the Hub offers sooner, and a 2 s ask of every run is the
+    // unordered queue this replaces.
+    const backoff = kind === "rate-limited" ? Math.max(LAUNCH_BACKOFF_MILLIS, job.effect._tag === "Restartable" ? job.effect.backoffMillis : 0) : (waitMillis ?? LAUNCH_BACKOFF_MILLIS)
     const immediate = meta.launchFailSince === undefined && (kind === "ambiguous" || kind === "snapshot-gone")
     setMeta(draft, entry.key, { ...metaOf(draft, entry.key), launchFailSince: since, retryAt: immediate ? now : now + backoff })
     if (entry.state._tag === "Attempting") {
@@ -643,6 +691,13 @@ const driveTime = (
       }
       if (meta.retryAt !== undefined && now >= meta.retryAt) {
         if (job === undefined) continue
+        if (s.state._tag === "Lost" && s.state.reason === "full") {
+          setMeta(draft, entry.key, { ...metaOf(draft, entry.key), retryAt: undefined })
+          entry.state = { _tag: "Attempting", attempt: s.attempt, number: s.number, state: { _tag: "Intended" } }
+          draft.commands.push({ _tag: "Launch", attempt: s.attempt, instance: { ...entry.key } })
+          draft.changed = true
+          continue
+        }
         launchNewAttempt(state, draft, entry, metaOf(draft, entry.key))
       }
       continue
@@ -742,18 +797,44 @@ const tryExpandMatrix = (
 ): void => {
   if (job.matrix === undefined) return
   if (instancesOf(draft.instances, job.id as string).length > 0) return
-  const over = safeEvaluate(ctx, job.matrix.over, toEvaluateEnv(plan, view, undefined, ctx.files))
+  if (draft.runCancelled) {
+    // Decision: a run-level cancel ends what never started as cancelled, not
+    // failed. `over` reads Absent once its producer is cancelled, and failing
+    // the job over that would turn a cancellation into a run failure.
+    draft.instances.push({
+      key: { job: job.id, key: "" },
+      state: { _tag: "Finished", status: "cancelled", outputs: {} },
+    })
+    draft.changed = true
+    return
+  }
+  const over = safeEvaluate(ctx, job.matrix.over, toEvaluateEnv(plan, view, undefined, ctx.files, undefined, ctx.timings))
   const elements = asArray(over)
   if (elements === undefined) {
-    if (needsTerminal(draft.instances, job)) {
-      // Decision: `over` still unknown once all needs are terminal (or it is
-      // not an array) — author error, fail the job rather than stall it.
-      draft.instances.push({
-        key: { job: job.id, key: "" },
-        state: { _tag: "Finished", status: "failure", outputs: {} },
-      })
-      draft.changed = true
+    // Decision: a Value that is not an array is author error: fail once the
+    // needs are terminal (waiting cannot fix the type). Absent means the
+    // producer has not delivered (yet, or ever): wait for terminal needs,
+    // then behave exactly like a plain job with this needs/when rule —
+    // skipped when the rule fails — and fail only what would have proceeded
+    // (an unexpandable `over` with no dependency to blame).
+    if (over._tag === "Value") {
+      if (needsTerminal(draft.instances, job)) {
+        draft.instances.push({
+          key: { job: job.id, key: "" },
+          state: { _tag: "Finished", status: "failure", outputs: {} },
+        })
+        draft.changed = true
+      }
+      return
     }
+    if (!needsTerminal(draft.instances, job)) return
+    const ready = readinessOf(ctx, view, plan, state, draft.instances, job, undefined)
+    if (!ready.proceed && ready.wait) return
+    draft.instances.push({
+      key: { job: job.id, key: "" },
+      state: { _tag: "Finished", status: ready.proceed ? "failure" : "skipped", outputs: {} },
+    })
+    draft.changed = true
     return
   }
   if (elements.length > job.matrix.max) {
@@ -767,7 +848,7 @@ const tryExpandMatrix = (
   const seen = new Set<string>()
   const keys: Array<string> = []
   for (const el of elements) {
-    const k = asString(safeEvaluate(ctx, job.matrix.key, toEvaluateEnv(plan, view, el, ctx.files)))
+    const k = asString(safeEvaluate(ctx, job.matrix.key, toEvaluateEnv(plan, view, el, ctx.files, undefined, ctx.timings)))
     if (k === undefined || k === "" || seen.has(k)) {
       // Decision: duplicate, empty, or absent keys fail the whole job: keys
       // are identity, and guessing would corrupt reuse and status.
@@ -826,6 +907,7 @@ const applyFailFast = (
       }
     } else if (s._tag === "Attempting" && s.state._tag === "Lost") {
       const meta = metaOf(draft, e.key)
+      destroy(draft, e.key, s.attempt)
       finishEntry(
         draft,
         plan,
@@ -986,7 +1068,7 @@ export const step = (
     grants: draft.grants,
     plan: draft.planDigest,
     seq: state.seq + 1,
-    extra: { instances: draft.metas, launchedAt: draft.launchedAt },
+    extra: { instances: draft.metas, launchedAt: draft.launchedAt, runCancelled: draft.runCancelled },
   }
 
   const commands: Array<Command> = [...draft.commands]
@@ -1021,10 +1103,15 @@ const applyEvent = (
         if (job.matrix !== undefined) continue
         const key: InstanceKey = { job: job.id, key: "" }
         const kept = keep[metaKey(key)]
+        // A run-level cancel that landed while planning ends what never
+        // started as cancelled; kept outputs already ran, so they stand.
+        const unstarted: InstanceState = draft.runCancelled
+          ? { _tag: "Finished", status: "cancelled", outputs: {} }
+          : { _tag: "Blocked" }
         draft.instances.push({
           key,
           state: kept === undefined
-            ? { _tag: "Blocked" }
+            ? unstarted
             : { _tag: "Finished", status: "success", outputs: { ...kept }, reusedFrom: keptFrom },
         })
         setMeta(draft, key, emptyMeta())
@@ -1114,7 +1201,21 @@ const applyEvent = (
       if (a._tag !== "Intended" && a._tag !== "Launched") return
       const job = findJob(plan, state, entry.key.job)
       if (job === undefined) return
-      applyLaunchFailed(plan, state, draft, now, entry, job, event.attempt as string, event.error.kind)
+      applyLaunchFailed(plan, state, draft, now, entry, job, event.attempt as string, event.error.kind, "waitMillis" in event ? event.waitMillis : undefined)
+      return
+    }
+    case "CapacityReady": {
+      const entry = findEntry(draft, event.instance)
+      if (entry === undefined || entry.state._tag !== "Attempting" || entry.state.state._tag !== "Lost") return
+      const lost = entry.state.state
+      // Only a machine wait comes forward. A failure retry's backoff is not the Hub's to shorten, and a repeated offer
+      // for an attempt already running changes nothing.
+      if (lost.reason !== "full" && lost.reason !== "capacity") return
+      const meta = metaOf(draft, entry.key)
+      if (meta.retryAt === undefined) return
+      // Setting the due time to now lets driveTime relaunch in this same pass.
+      setMeta(draft, entry.key, { ...meta, retryAt: now })
+      draft.changed = true
       return
     }
     case "Claimed": {
@@ -1202,6 +1303,12 @@ const applyEvent = (
       return
     }
     case "CancelRequested": {
+      if (event.instance === undefined && !draft.runCancelled) {
+        // Unexpanded matrix jobs have no instances to finish below; the
+        // scheduler reads this flag to end them as cancelled instead.
+        draft.runCancelled = true
+        draft.changed = true
+      }
       const targets =
         event.instance === undefined
           ? draft.instances.filter((e) => e.state._tag !== "Finished")
@@ -1263,6 +1370,14 @@ const applyEvent = (
       finishEntry(draft, plan, state, entry, event.as, outputs, s.attempt, undefined)
       const after = metaOf(draft, entry.key)
       setMeta(draft, entry.key, { ...after, resolvedBy: event.by })
+      return
+    }
+    case "Rejected": {
+      const entry = findEntry(draft, event.instance as InstanceKey)
+      // Decision: only AwaitingApproval can be rejected (gate denial,
+      // unknown environment, 409/422 from GitHub). Anything else is ignored.
+      if (entry === undefined || entry.state._tag !== "AwaitingApproval") return
+      finishEntry(draft, plan, state, entry, "failure", {}, undefined, undefined)
       return
     }
   }

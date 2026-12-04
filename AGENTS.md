@@ -1,7 +1,7 @@
 # cf-ci
 
 Self-hosted CI on Cloudflare, authored in Effect 4 TypeScript. Objective, in order: correct, fast, proper caching.
-Design: `docs/synthesis.md` (decisions), `docs/rationale.md` (crash table, trust rules), `docs/reference/sketch.ts` (API).
+Design: `docs/design/synthesis.md` (decisions), `docs/design/rationale.md` (crash table, trust rules), `docs/design/reference/sketch.ts` (API).
 Where `packages/plan/src` and the sketch differ, `packages/plan/src` wins. It is the frozen contract: report a needed
 change, do not edit it.
 

@@ -31,6 +31,45 @@ beforeAll(async () => {
       res.end(JSON.stringify({ runs: [] }))
       return
     }
+    if (req.url === "/api/schedules?repository=acme%2Fshop") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ schedules: [] }))
+      return
+    }
+    if (req.url === "/api/hooks/acme/shop/erp") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ secret: "s3cr3t" }))
+      return
+    }
+    if (req.url === "/api/dispatch/" + "a".repeat(20)) {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ state: "pending" }))
+      return
+    }
+    if (req.url === "/api/audit?repository=acme%2Fshop&action=shell&limit=10") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ entries: [{ id: "a1", at: 1, action: "shell", actor: "op", repository: "acme/shop", target: "att-1", detail: "pwd" }] }))
+      return
+    }
+    if (req.url === "/api/stats?repository=acme%2Fshop") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({
+        waits: { count: 1, p50Ms: 50, p95Ms: 50, maxMs: 50, countsByReason: { lock: 1 } },
+        advice: {},
+        cost: { totalUsd: 0.01, byJob: { "check/test": 0.01 } },
+      }))
+      return
+    }
+    if (req.method === "POST" && req.url === "/api/attempts/att-1/release") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({}))
+      return
+    }
+    if (req.method === "POST" && req.url === "/api/attempts/att-1/shell") {
+      res.writeHead(200, { "content-type": "application/json" })
+      res.end(JSON.stringify({ exitCode: 0, stdout: "ok\n", stderr: "" }))
+      return
+    }
     res.writeHead(200, { "content-type": "application/json" })
     res.end(JSON.stringify({ id: "x" }))
   })
@@ -69,5 +108,35 @@ describe("operator client against a real HTTP server", () => {
       const failure = exit.cause.reasons.find((r) => r._tag === "Fail")
       expect(failure?.error).toMatchObject({ status: 502, tag: "unparsed" })
     }
+  })
+
+  it("reads dispatch status, schedules and hook secrets from their routes", async () => {
+    seen.length = 0
+    const status = await Effect.runPromise(client("tok-1").pipe(Effect.flatMap((c) => c.dispatchStatus("a".repeat(20)))))
+    expect(status).toEqual({ state: "pending" })
+    expect(seen.at(-1)).toMatchObject({ method: "GET", url: "/api/dispatch/" + "a".repeat(20), auth: "Bearer tok-1" })
+    await Effect.runPromise(client("tok-1").pipe(Effect.flatMap((c) => c.schedules("acme/shop"))))
+    expect(seen.at(-1)).toMatchObject({ method: "GET", url: "/api/schedules?repository=acme%2Fshop" })
+    const hook = await Effect.runPromise(client("tok-1").pipe(Effect.flatMap((c) => c.hookSecret("acme", "shop", "erp"))))
+    expect(hook).toEqual({ secret: "s3cr3t" })
+    expect(seen.at(-1)).toMatchObject({ method: "GET", url: "/api/hooks/acme/shop/erp" })
+  })
+
+  it("reads audit, stats, and executes releaseAttempt and shellAttempt", async () => {
+    seen.length = 0
+    const audit = await Effect.runPromise(client("tok-1").pipe(Effect.flatMap((c) => c.audit({ repository: "acme/shop", action: "shell", limit: 10 }))))
+    expect(audit.entries).toHaveLength(1)
+    expect(seen.at(-1)).toMatchObject({ method: "GET", url: "/api/audit?repository=acme%2Fshop&action=shell&limit=10" })
+
+    const stats = await Effect.runPromise(client("tok-1").pipe(Effect.flatMap((c) => c.stats("acme/shop"))))
+    expect(stats.cost.totalUsd).toBe(0.01)
+    expect(seen.at(-1)).toMatchObject({ method: "GET", url: "/api/stats?repository=acme%2Fshop" })
+
+    await Effect.runPromise(client("tok-1").pipe(Effect.flatMap((c) => c.releaseAttempt("att-1"))))
+    expect(seen.at(-1)).toMatchObject({ method: "POST", url: "/api/attempts/att-1/release" })
+
+    const shell = await Effect.runPromise(client("tok-1").pipe(Effect.flatMap((c) => c.shellAttempt("att-1", { command: "pwd" }))))
+    expect(shell).toEqual({ exitCode: 0, stdout: "ok\n", stderr: "" })
+    expect(seen.at(-1)).toMatchObject({ method: "POST", url: "/api/attempts/att-1/shell" })
   })
 })

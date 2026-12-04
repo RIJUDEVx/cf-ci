@@ -4,8 +4,11 @@ import type { Bucket, BucketBody, BucketGetOptions, BucketHead, BucketListResult
 /** In-memory R2 stand-in, faithful where the tests rely on it:
  *  conditional put (`etagDoesNotMatch: "*"` returns null), server-side sha256
  *  verification, lexicographic list order with limit/cursor pagination,
- *  byte ranges incl. suffix, multipart part storage/complete/abort, and a
- *  deterministic clock for `uploadedAt` ordering. */
+ *  byte ranges incl. suffix (the served slice comes back normalized as
+ *  `{offset, length}` next to the full `size`, as R2's `object.range` reads
+ *  against `object.size`; a start past the end throws, while a missing key
+ *  is `null`), multipart part storage/complete/abort, and a deterministic
+ *  clock for `uploadedAt` ordering. */
 
 const sha256Hex = async (bytes: Uint8Array<ArrayBuffer>): Promise<string> => {
   const digest = await crypto.subtle.digest("SHA-256", bytes)
@@ -55,6 +58,15 @@ export class FakeBucket implements Bucket {
   private clock = 1_700_000_000_000
   private uploadSeq = 0
 
+  /** Bucket operations performed, so tests can prove single-op reads. */
+  heads = 0
+  gets = 0
+
+  /** How an unsatisfiable range answers. R2 throws; `"whole"` models a
+   *  binding that answers the whole object instead (test-only: proves the
+   *  defensive branch handles both). */
+  unsatisfiableRange: "throw" | "whole" = "throw"
+
   /** Test hook: raw write bypassing the server (custom uploadedAt, legacy entries). */
   async seed(key: string, body: string, customMetadata: Record<string, string> = {}): Promise<void> {
     const bytes = new TextEncoder().encode(body)
@@ -74,32 +86,49 @@ export class FakeBucket implements Bucket {
   async get(key: string, options?: BucketGetOptions): Promise<BucketBody | null> {
     // Unexercised: blobs never issues conditional gets; the fake always
     // returns the body and ignores `onlyIf`.
+    this.gets++
     const entry = this.store.get(key)
     if (entry === undefined) return null
+    const size = entry.bytes.byteLength
     let bytes = entry.bytes
-    const range = options?.range
-    if (range !== undefined) {
-      if ("suffix" in range) {
-        if (range.suffix <= 0) return null
-        bytes = bytes.slice(Math.max(0, bytes.byteLength - range.suffix))
-      } else {
-        const end = range.length === undefined ? bytes.byteLength : range.offset + range.length
-        bytes = bytes.slice(range.offset, Math.min(end, bytes.byteLength))
+    const want = options?.range
+    if (want !== undefined) {
+      if ("suffix" in want) {
+        if (want.suffix <= 0) throw new Error(`range not satisfiable: suffix ${want.suffix} for ${key}`)
+        const start = Math.max(0, size - want.suffix)
+        bytes = bytes.slice(start)
+        return this.valued(key, entry, size, bytes, { offset: start, length: bytes.byteLength, suffix: undefined })
       }
+      // Blobs never sends a negative offset (suffix covers it); anything
+      // past the end throws like R2, whose range failure is an error rather
+      // than a null (null means the key is missing).
+      if (want.offset < 0 || want.offset >= size) {
+        if (this.unsatisfiableRange === "whole" && want.offset >= 0) return this.valued(key, entry, size, bytes, undefined)
+        throw new Error(`range not satisfiable: offset ${want.offset} past end of ${size} for ${key}`)
+      }
+      const end = want.length === undefined ? size : Math.min(want.offset + want.length, size)
+      bytes = bytes.slice(want.offset, end)
+      return this.valued(key, entry, size, bytes, { offset: want.offset, length: bytes.byteLength, suffix: undefined })
     }
+    return this.valued(key, entry, size, bytes, undefined)
+  }
+
+  private valued(key: string, entry: Entry, size: number, bytes: Uint8Array, range: BucketBody["range"]): BucketBody {
     const snapshot = bytes
-    return {
+    const body: BucketBody = {
       key,
-      size: entry.bytes.byteLength,
+      size,
       etag: entry.etag,
       uploaded: entry.uploaded,
       customMetadata: { ...entry.customMetadata },
       httpMetadata: { contentType: entry.contentType },
       body: new ReadableStream<Uint8Array>({ start: (c) => { c.enqueue(snapshot); c.close() } }),
     }
+    return range === undefined ? body : { ...body, range }
   }
 
   async head(key: string): Promise<BucketHead | null> {
+    this.heads++
     const entry = this.store.get(key)
     if (entry === undefined) return null
     return {

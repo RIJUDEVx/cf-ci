@@ -244,6 +244,30 @@ describe("launch failures", () => {
     expect(now).toBeGreaterThanOrEqual(600_000)
   })
 
+  it("a full install is waited for without a limit, and a cancel ends the wait", () => {
+    const { plan, ctx, state } = boot([makeJob("a")])
+    let s = apply(plan, state, { _tag: "LaunchFailed", attempt: "run1.a..1" as AttemptId, error: launchError("full") }, 0, ctx).state
+    let now = 1_000
+    let tries = 0
+    for (; now < 2 * 3_600_000; now += 1_000) {
+      const w = apply(plan, s, { _tag: "Tick" }, now, ctx)
+      s = w.state
+      for (const a of launchAttempts(w.commands)) { tries++; s = apply(plan, s, { _tag: "LaunchFailed", attempt: a as AttemptId, error: launchError("full") }, now, ctx).state }
+    }
+    expect(tries).toBeGreaterThan(3_000)
+    expect(instanceState(s, "a")?._tag).toBe("Attempting")
+    let launched: ReadonlyArray<string> = []
+    for (const end = now + 5_000; launched.length === 0 && now < end; now += 1_000) {
+      const w = apply(plan, s, { _tag: "Tick" }, now, ctx)
+      s = w.state
+      launched = launchAttempts(w.commands)
+    }
+    expect(launched.length).toBe(1)
+    s = apply(plan, s, { _tag: "LaunchFailed", attempt: launched[0] as AttemptId, error: launchError("full") }, now, ctx).state
+    s = apply(plan, s, { _tag: "CancelRequested", by: "t", instance: keyOf("a") }, now, ctx).state
+    expect(instanceState(s, "a")).toMatchObject({ _tag: "Finished", status: "cancelled" })
+  })
+
   it("a machine that stops before claiming is replaced at once", () => {
     const { plan, ctx, state } = boot([makeJob("a")])
     const attempt = "run1.a..1" as AttemptId

@@ -18,6 +18,34 @@ export const APP_PERMISSIONS = {
 /** Events to ask for. GitHub sends `installation` to every App unasked, and refuses a manifest that names it. */
 export const APP_EVENTS = ["pull_request", "push", "check_run", "check_suite", "deployment"] as const
 
+/**
+ * Extra App permissions the deploys stage needs beyond the base set. The
+ * environments API (read an environment, list custom branch patterns) is under
+ * "Actions"; env secrets/variables under "Environments"; repo variables under
+ * "Variables"; team membership under organization "Members". Deployments
+ * (create, list, statuses) is already in the base set; it moves here when the
+ * option is off.
+ */
+export const DEPLOYMENT_PERMISSIONS = {
+  actions: "read",
+  environments: "read",
+  members: "read",
+  variables: "read",
+  deployments: "write",
+} as const
+
+/** Extra webhook events the deploys stage needs: someone else's deployment firing `Trigger.deployment`. */
+export const DEPLOYMENT_EVENTS = ["deployment"] as const
+
+export interface ManifestOptions {
+  /**
+   * Include the deploys stage (environments, deployments, secrets import).
+   * Default false: the base app reports checks only. Opt in when the install
+   * runs `Job.once`.
+   */
+  readonly deployments?: boolean
+}
+
 export interface ManifestInput {
   readonly name: string
   readonly url: string
@@ -28,16 +56,21 @@ export interface ManifestInput {
 }
 
 /** The JSON for GitHub's app-manifest flow (POST it to /settings/apps/new with a `manifest` form field). */
-export const appManifest = (input: ManifestInput) => ({
-  name: input.name,
-  url: input.url,
-  hook_attributes: { url: input.webhookUrl, active: true },
-  redirect_url: input.redirectUrl,
-  ...(input.setupUrl === undefined ? {} : { setup_url: input.setupUrl }),
-  public: false,
-  default_permissions: APP_PERMISSIONS,
-  default_events: APP_EVENTS,
-})
+export const appManifest = (input: ManifestInput, options?: ManifestOptions) => {
+  const withDeployments = options?.deployments ?? false
+  const { deployments: _dropped, ...basePermissions } = APP_PERMISSIONS
+  const baseEvents = APP_EVENTS.filter((e) => !(DEPLOYMENT_EVENTS as ReadonlyArray<string>).includes(e))
+  return {
+    name: input.name,
+    url: input.url,
+    hook_attributes: { url: input.webhookUrl, active: true },
+    redirect_url: input.redirectUrl,
+    ...(input.setupUrl === undefined ? {} : { setup_url: input.setupUrl }),
+    public: false,
+    default_permissions: withDeployments ? { ...basePermissions, ...DEPLOYMENT_PERMISSIONS } : basePermissions,
+    default_events: withDeployments ? [...baseEvents, ...DEPLOYMENT_EVENTS] : baseEvents,
+  }
+}
 
 const Conversion = Schema.Struct({
   id: Schema.Number,

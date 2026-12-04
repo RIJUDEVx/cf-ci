@@ -32,19 +32,29 @@ import type {
  *   Cancel was requested; no contract state records it.
  * - `InstanceMeta.element`: matrix element values. `InstanceKey.key` is the derived
  *   string key, not the element; claim-time evaluation with `Element` needs this.
- * - `InstanceMeta.failuresUsed` / `infraUsed`: consumed failure/infrastructure
- *   retry counts. Not in the contract.
+ * - `InstanceMeta.failuresUsed` / `infraUsed` / `flakyUsed`: consumed failure,
+ *   infrastructure and flaky retry counts. Not in the contract.
+ * - `InstanceMeta.flakyFrom`: the attempt whose failed tests the running attempt retries. Only a flaky retry sets
+ *   it, so the server can narrow that attempt's shard to the failed files; every other retry keeps the shard whole.
  * - `InstanceMeta.destroyed`: attempt ids already emitted as `Destroy`, so every
  *   ended attempt emits `Destroy` exactly once per transition (replays may repeat,
  *   commands are idempotent by key).
  * - `InstanceMeta.resolvedBy` / `approvedBy`: audit trail for Resolved/Approved.
  *   The contract records neither.
+- `RunExtra.runCancelled`: a run-level `CancelRequested` happened. Unexpanded
+ *   matrix jobs have no instances to finish, so the scheduler reads this to
+ *   end them as cancelled instead of expanding (or failing) them.
  */
 
 export interface InstanceMeta {
   readonly nextAttempt: number
   readonly failuresUsed: number
   readonly infraUsed: number
+  /** Flaky-test retries used (at most one per instance). */
+  readonly flakyUsed: number
+  /** The attempt whose failing tests this attempt retries: set only by a flaky retry, so only that attempt's
+   *  shard narrows to the files that failed. */
+  readonly flakyFrom?: string | undefined
   readonly retryAt?: number | undefined
   readonly launchFailSince?: number | undefined
   readonly cancelAt?: number | undefined
@@ -71,6 +81,8 @@ export interface RunExtra {
   readonly instances: Readonly<Record<string, InstanceMeta>>
   /** Attempt id -> wall-clock millis when `Launched` was applied. */
   readonly launchedAt: Readonly<Record<string, number>>
+  /** True once a run-level `CancelRequested` was applied. */
+  readonly runCancelled: boolean
 }
 
 export type ExtendedRunState = RunState & { readonly extra: RunExtra }
@@ -83,12 +95,13 @@ export const emptyMeta = (): InstanceMeta => ({
   nextAttempt: 1,
   failuresUsed: 0,
   infraUsed: 0,
+  flakyUsed: 0,
   lookupDone: false,
   lockHeld: false,
   destroyed: {},
 })
 
-export const emptyExtra = (): RunExtra => ({ instances: {}, launchedAt: {} })
+export const emptyExtra = (): RunExtra => ({ instances: {}, launchedAt: {}, runCancelled: false })
 
 /** The reducer also accepts this synthetic event, fired by the server when a
  *  `WakeAt` time arrives. It drives time-based transitions only (unclaimed
@@ -96,6 +109,18 @@ export const emptyExtra = (): RunExtra => ({ instances: {}, launchedAt: {} })
  *  Contract events carry no such tick, and without it time could never advance a
  *  run that receives no other events. */
 export type TickEvent = { readonly _tag: "Tick" }
+
+/** Needed event: gate denial fails an AwaitingApproval instance with the reason. Only valid in AwaitingApproval. */
+export type RejectedEvent = { readonly _tag: "Rejected"; readonly instance: InstanceKey; readonly reason: string }
+
+/** Fired by the Hub when its machine queue reaches this waiter: try the launch now, ahead of the fallback timer. */
+export type CapacityReadyEvent = { readonly _tag: "CapacityReady"; readonly instance: InstanceKey }
+
+/** A launch failure the Hub has queued. `waitMillis` sets the fallback when the Hub's offer is lost, so the run
+ *  does not ask again on its own every 2 s and queue order is the Hub's to keep. */
+export type QueuedLaunchFailed = Extract<import("@cf-ci/plan").RunEvent, { _tag: "LaunchFailed" }> & {
+  readonly waitMillis?: number
+}
 
 /** Results a re-run keeps from the run it repeats, by `metaKey`. Matrix elements are not kept: they expand again. */
 export type KeptPlanned = Extract<import("@cf-ci/plan").RunEvent, { _tag: "Planned" }> & {
@@ -107,6 +132,9 @@ export type RunInput =
   | import("@cf-ci/plan").RunEvent
   | KeptPlanned
   | TickEvent
+  | RejectedEvent
+  | CapacityReadyEvent
+  | QueuedLaunchFailed
 
 /** Total expression result, mirroring `@cf-ci/plan`. Imported from the frozen
  *  contract rather than redefined: the reducer never interprets expressions
@@ -121,6 +149,8 @@ export type EvaluateFn = (node: ExprNode, env: EvaluateEnv) => Evaluated
 export interface StepCtx {
   readonly files: FilesOracle
   readonly evaluate: EvaluateFn
+  /** Earlier timings by suite, read once per run and kept. Absent reads as empty. */
+  readonly timings?: (suite: string) => Readonly<Record<string, number>>
 }
 
 /** Milliseconds. Tunable in one place; all are behaviour, not policy. */
@@ -130,3 +160,5 @@ export const LAUNCH_RETRY_WINDOW_MILLIS = 600_000
 export const CANCEL_ACK_MILLIS = 60_000
 /** Least wait between launches after a failed one. */
 export const LAUNCH_BACKOFF_MILLIS = 2_000
+/** A queued launch's fallback when the Hub's offer is lost: one slow ask, not the 2 s loop the queue replaces. */
+export const WAIT_FALLBACK_MILLIS = 10_000

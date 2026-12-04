@@ -110,7 +110,7 @@ function go() {
   say("");
   const staysOnRun = route.view === "run" && page !== null && page.id === route.id;
   if (!staysOnRun) stopLog();
-  const work = !token ? signIn(route) : route.view === "run" ? showRun(route, signal) : route.view === "caches" ? showCaches(route, signal) : showRuns(route, signal);
+  const work = !token ? signIn(route) : route.view === "run" ? showRun(route, signal) : route.view === "dispatch" ? showDispatch(route, signal) : route.view === "schedules" ? showSchedules(route, signal) : route.view === "caches" ? showCaches(route, signal) : route.view === "stats" ? showStats(route, signal) : route.view === "audit" ? showAudit(route, signal) : showRuns(route, signal);
   work.catch((error) => {
     if (signal.aborted || (error && error.name === "AbortError")) return;
     if (error instanceof Failure && error.signIn) return signIn(route);
@@ -265,27 +265,52 @@ async function loadRun() {
   }
 }
 
+function runTimelineText(run, selected, jobs) {
+  const tl = (selected && selected.timeline) || (jobs.find((j) => j.timeline) || {}).timeline || {};
+  const parts = [];
+  const delta = (label, from, to) => {
+    if (typeof from === "number" && typeof to === "number" && to >= from) {
+      parts.push(label + " " + formatDuration(to - from));
+    }
+  };
+  const delivered = tl.deliveredAt !== undefined ? tl.deliveredAt : run.deliveredAt;
+  const published = tl.publishedAt !== undefined ? tl.publishedAt : run.publishedAt;
+  delta("delivered->queued", delivered, tl.queuedAt);
+  delta("queued->start", tl.queuedAt, tl.startedAt);
+  delta("start->claim", tl.startedAt, tl.claimedAt);
+  if (typeof tl.bootMs === "number") parts.push("boot " + formatDuration(tl.bootMs));
+  delta("claim->finish", tl.claimedAt, tl.finishedAt);
+  delta("finish->publish", tl.finishedAt, published);
+  delta("total", delivered, run.finishedAt !== undefined ? run.finishedAt : tl.finishedAt);
+  return parts.join(" · ");
+}
+
 function drawRun(current) {
   const detail = current.detail;
   const route = current.route;
   const run = detail.run;
+  const ordered = orderJobs(detail.jobs);
+  const now = Date.now();
+  const selected = pickJob(detail.jobs, route);
   const actions = [];
   if (!isTerminal(run.status)) actions.push(actionButton("Cancel run", "/api/runs/" + enc(run.id) + "/cancel", {}, "Cancel this whole run?"));
   actions.push(actionButton("Re-run failed", "/api/runs/" + enc(run.id) + "/rerun", { only: "failed" }, "Start a new run that repeats only the failed jobs?", true));
   actions.push(actionButton("Re-run all", "/api/runs/" + enc(run.id) + "/rerun", { only: "all" }, "Start a new run of every job?", true));
-  current.header.replaceChildren(
+  const metaParts = [run.repository, run.pipeline, run.event, run.ref, run.sha.slice(0, 7), run.actor];
+  if (run.costUsd !== undefined) metaParts.push(formatUsd(run.costUsd));
+  const timelineText = runTimelineText(run, selected, detail.jobs);
+  const headerChildren = [
     el("h1", { tabindex: "-1", text: run.title }),
-    el("p", { className: "run-meta" }, [statusNode(run.status), el("span", { className: "muted", text: " " + [run.repository, run.pipeline, run.event, run.ref, run.sha.slice(0, 7), run.actor].join(" · ") })]),
-    el("div", { className: "actions" }, actions),
-  );
+    el("p", { className: "run-meta" }, [statusNode(run.status), el("span", { className: "muted", text: " " + metaParts.filter(Boolean).join(" · ") })]),
+  ];
+  if (timelineText) headerChildren.push(el("p", { className: "muted run-timeline", text: timelineText }));
+  headerChildren.push(el("div", { className: "actions" }, actions));
+  current.header.replaceChildren(...headerChildren);
   current.problems.replaceChildren(...(detail.problems.length === 0 ? [] : [
     el("h2", { text: "Problems in the pipeline file" }),
     el("ul", { className: "problems" }, detail.problems.map((p) => el("li", { text: p.file + ":" + p.line + "  " + p.message }))),
   ]));
 
-  const ordered = orderJobs(detail.jobs);
-  const now = Date.now();
-  const selected = pickJob(detail.jobs, route);
   const items = ordered.map((entry) => jobItem(entry, now, entry.job === selected, current));
   current.jobsPane.replaceChildren(el("h2", { text: "Jobs" }), items.length === 0 ? el("p", { className: "muted", text: "No jobs yet." }) : el("ol", { className: "jobs", "aria-label": "Jobs in dependency order" }, items));
 
@@ -334,6 +359,51 @@ function jobDuration(job, now) {
   return "running " + formatDuration(now - job.startedAt);
 }
 
+async function openPreview(attemptId) {
+  try {
+    const headers = token ? { Authorization: "Bearer " + token } : {};
+    const response = await fetch("/preview/" + enc(attemptId) + "/", { headers: headers, cache: "no-store" });
+    if (response.status === 401) {
+      forgetToken();
+      throw new Failure("The token was refused. Sign in again.", 401, true);
+    }
+    if (!response.ok) throw new Failure("Preview failed: HTTP " + response.status, response.status, false);
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    window.open(url, "_blank", "noopener,noreferrer");
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (error) {
+    say(error instanceof Error ? error.message : "Preview failed");
+  }
+}
+
+function shellForm(attemptId) {
+  const input = el("input", { type: "text", placeholder: "Diagnostic command (e.g. ls -la)", autocomplete: "off", spellcheck: "false", required: true });
+  const runBtn = el("button", { type: "submit", text: "Run" });
+  const output = el("pre", { className: "shell-out", hidden: true });
+  const form = el("form", { className: "shell-form" }, [input, runBtn]);
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    const command = input.value.trim();
+    if (!command) return;
+    runBtn.disabled = true;
+    output.hidden = false;
+    output.textContent = "Running…";
+    try {
+      const res = await api("/api/attempts/" + enc(attemptId) + "/shell", { method: "POST", body: { command: command } });
+      const chunks = ["exit " + res.exitCode];
+      if (res.stdout) chunks.push(res.stdout);
+      if (res.stderr) chunks.push("[stderr]\n" + res.stderr);
+      output.textContent = chunks.join("\n");
+    } catch (error) {
+      output.textContent = "Shell error: " + (error instanceof Error ? error.message : String(error));
+    } finally {
+      runBtn.disabled = false;
+    }
+  });
+  return el("div", {}, [form, output]);
+}
+
 function jobItem(entry, now, selected, current) {
   const job = entry.job;
   const route = { view: "run", id: current.id, job: job.job, key: job.key, step: "", line: "" };
@@ -341,15 +411,25 @@ function jobItem(entry, now, selected, current) {
   if (job.key) parts.push(job.key);
   const meta = [jobDuration(job, now)];
   if (job.overheadMs !== undefined) meta.push("overhead " + formatDuration(job.overheadMs));
+  if (job.cpuMs !== undefined) meta.push("cpu " + formatDuration(job.cpuMs));
+  if (job.peakMemoryBytes !== undefined) meta.push("mem " + formatBytes(job.peakMemoryBytes));
+  if (job.costUsd !== undefined) meta.push(formatUsd(job.costUsd));
+  const isHeld = job.heldUntil !== undefined && job.heldUntil > now;
   const children = [
     el("button", { type: "button", className: "job-main", "aria-current": selected ? "true" : false, onClick: () => { location.hash = routeHash(route); } }, [
       statusNode(job.status),
       el("span", { className: "job-name", text: parts.join(" · ") }),
       job.reusedFrom ? el("span", { className: "badge", text: "reused from run " + job.reusedFrom }) : null,
+      job.sizeAdvice ? el("span", { className: "badge badge-warn", text: "recommend " + job.sizeAdvice.recommended + ": " + job.sizeAdvice.reason }) : null,
+      isHeld ? el("span", { className: "badge badge-warn", text: "held until " + clock(job.heldUntil) }) : null,
       el("span", { className: "muted", text: meta.filter(Boolean).join(" · ") }),
     ]),
   ];
   if (job.reason) children.push(el("p", { className: "muted", text: job.reason }));
+  if (job.since !== undefined) children.push(el("p", { className: "muted", text: "waiting since " + clock(job.since) }));
+  if (job.reviewers && job.reviewers.length > 0) children.push(el("p", { className: "muted", text: "needs approval from: " + job.reviewers.join(", ") }));
+  if (job.approvals && job.approvals.length > 0) children.push(el("p", { className: "muted", text: "approved by " + job.approvals.map((a) => a.login).join(", ") }));
+  if (job.deploymentId !== undefined) children.push(el("p", { className: "muted", text: "deployment " + job.deploymentId }));
   if (job.needs.length > 0) children.push(el("p", { className: "muted", text: "needs " + job.needs.join(", ") }));
   const actions = [];
   if (job.status === "approval") actions.push(actionButton("Approve " + job.name, "/api/runs/" + enc(current.id) + "/approve", { job: job.job, key: job.key }, "Approve " + job.name + (job.key ? " (" + job.key + ")" : "") + " to run?"));
@@ -360,17 +440,26 @@ function jobItem(entry, now, selected, current) {
   if (!isTerminal(job.status) && job.status !== "skipped" && job.status !== "blocked") {
     actions.push(actionButton("Cancel " + job.name, "/api/runs/" + enc(current.id) + "/cancel", { job: job.job, key: job.key }, "Cancel " + job.name + "?"));
   }
+  if (isHeld && job.attempt) {
+    actions.push(actionButton("Release machine", "/api/attempts/" + enc(job.attempt) + "/release", {}, "Release the held machine for " + job.name + "?"));
+    if (job.previewPort) {
+      actions.push(el("button", { type: "button", text: "Open preview (:" + job.previewPort + ")", onClick: () => openPreview(job.attempt) }));
+    }
+  }
   if (actions.length > 0) children.push(el("div", { className: "actions" }, actions));
+  if (isHeld && job.attempt) children.push(shellForm(job.attempt));
   return el("li", { className: "job depth-" + Math.min(entry.depth, 6) }, children);
 }
 
 function stepButton(step, route, job) {
   const selected = route.step === step.id;
-  const detail = step.exitCode !== undefined ? "exit " + step.exitCode : "";
+  const parts = [];
+  if (step.exitCode !== undefined) parts.push("exit " + step.exitCode);
+  if (step.cpuMs !== undefined) parts.push("cpu " + formatDuration(step.cpuMs));
   return el("button", {
     type: "button", className: "step", "aria-pressed": String(selected),
     onClick: () => { location.hash = routeHash({ view: "run", id: page.id, job: job.job, key: job.key, step: step.id, line: "" }); },
-  }, [statusNode(step.status), el("span", { text: step.name }), el("span", { className: "muted", text: detail })]);
+  }, [statusNode(step.status), el("span", { text: step.name }), el("span", { className: "muted", text: parts.join(" · ") })]);
 }
 
 function actionButton(label, path, body, question, navigate) {
@@ -508,6 +597,107 @@ function logRow(current, line, index) {
   return el("div", { className: classes.join(" "), "data-line": String(index + 1), role: "listitem" }, children);
 }
 
+function parseInputs(text) {
+  const out = {};
+  for (const line of String(text).split("\n")) {
+    const trimmed = line.trim();
+    if (trimmed === "" || trimmed.startsWith("#")) continue;
+    const cut = trimmed.indexOf("=");
+    if (cut < 0) throw new Failure("input line without =: " + trimmed, 400, false);
+    const raw = trimmed.slice(cut + 1).trim();
+    let value = raw;
+    try { value = JSON.parse(raw); } catch (error) { value = raw; }
+    out[trimmed.slice(0, cut).trim()] = value;
+  }
+  return out;
+}
+
+async function pollDispatch(id, out, signal) {
+  for (let n = 0; n < 60; n += 1) {
+    const status = await api("/api/dispatch/" + enc(id), { signal: signal });
+    if (status.state === "started" && status.id) {
+      out.replaceChildren(el("p", {}, ["Run started: ", el("a", { href: "#/run/" + encodeURIComponent(status.id), text: status.id })]));
+      return;
+    }
+    if (status.state === "refused") {
+      out.replaceChildren(el("p", { text: "Dispatch refused: " + (status.reason || "no reason") }));
+      return;
+    }
+    out.replaceChildren(el("p", { className: "muted", text: "Evaluating the pipeline…" }));
+    await sleep(2000, signal);
+  }
+  out.replaceChildren(el("p", { className: "muted", text: "Still evaluating; the run will appear under Runs." }));
+}
+
+async function showDispatch(route, signal) {
+  const repo = el("input", { id: "d-repo", type: "text", value: "", placeholder: "owner/name", autocomplete: "off", required: true });
+  const pipeline = el("input", { id: "d-pipeline", type: "text", value: "", placeholder: "pipeline", autocomplete: "off", required: true });
+  const ref = el("input", { id: "d-ref", type: "text", value: "", placeholder: "branch or tag; empty means the default branch", autocomplete: "off" });
+  const inputs = el("textarea", { id: "d-inputs", placeholder: "KEY=VALUE, one per line" });
+  const key = el("input", { id: "d-key", type: "text", value: "", placeholder: "optional idempotency key", autocomplete: "off" });
+  const out = el("div", { className: "dispatch-out", "aria-live": "polite" });
+  const form = el("form", { className: "panel" }, [
+    el("label", { for: "d-repo", text: "Repository" }), repo,
+    el("label", { for: "d-pipeline", text: "Pipeline" }), pipeline,
+    el("label", { for: "d-ref", text: "Ref" }), ref,
+    el("label", { for: "d-inputs", text: "Inputs" }), inputs,
+    el("label", { for: "d-key", text: "Idempotency key" }), key,
+    el("button", { type: "submit", text: "Run" }),
+  ]);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    let body;
+    try {
+      body = { repository: repo.value.trim(), pipeline: pipeline.value.trim(), inputs: parseInputs(inputs.value) };
+    } catch (error) {
+      out.replaceChildren(el("p", { text: "Inputs: " + error.message }));
+      return;
+    }
+    if (ref.value.trim() !== "") body.ref = ref.value.trim();
+    if (key.value.trim() !== "") body.key = key.value.trim();
+    out.replaceChildren(el("p", { className: "muted", text: "Dispatching…" }));
+    api("/api/dispatch", { method: "POST", body: body, signal: signal }).then(
+      (reply) => pollDispatch(reply.id, out, signal),
+      (error) => { out.replaceChildren(el("p", { text: "Dispatch failed: " + error.message })); },
+    );
+  });
+  main.replaceChildren(heading("Run a pipeline"), form, out);
+  main.querySelector("h1").focus();
+  return Promise.resolve();
+}
+
+async function showSchedules(route, signal) {
+  const filter = el("input", { id: "repo", type: "search", value: route.repository, placeholder: "owner/name", autocomplete: "off" });
+  const form = el("form", { className: "filter" }, [el("label", { for: "repo", text: "Repository" }), filter, el("button", { type: "submit", text: "Show" })]);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    location.hash = routeHash({ view: "schedules", repository: filter.value.trim() });
+  });
+  const table = el("div", { className: "table-wrap" });
+  main.replaceChildren(heading("Schedules"), form, table);
+  const query = route.repository ? "?repository=" + encodeURIComponent(route.repository) : "";
+  let list = [];
+  try {
+    const reply = await api("/api/schedules" + query, { signal: signal });
+    list = reply.schedules;
+  } catch (error) {
+    say(error.message);
+    return;
+  }
+  const head = el("tr", {}, ["Repository", "Pipeline", "Cron", "Zone", "Next fire"].map((t) => el("th", { scope: "col", text: t })));
+  const rows = list.map((s) => el("tr", {}, [
+    el("td", { text: s.repository }),
+    el("td", { text: s.pipeline }),
+    el("td", { text: s.cron }),
+    el("td", { text: s.timeZone }),
+    el("td", { text: clock(s.next) }),
+  ]));
+  table.replaceChildren(list.length === 0
+    ? el("p", { className: "muted", text: "No schedules armed." })
+    : el("table", {}, [el("thead", {}, [head]), el("tbody", {}, rows)]));
+  main.querySelector("h1").focus();
+}
+
 async function showCaches(route, signal) {
   const filter = el("input", { id: "repo", type: "search", value: route.repository, placeholder: "owner/name", autocomplete: "off" });
   const form = el("form", { className: "filter" }, [el("label", { for: "repo", text: "Repository" }), filter, el("button", { type: "submit", text: "Show" })]);
@@ -540,6 +730,116 @@ async function showCaches(route, signal) {
   ]));
   table.replaceChildren(report.bases.length === 0
     ? el("p", { className: "muted", text: "No cache bases yet." })
+    : el("table", {}, [el("thead", {}, [head]), el("tbody", {}, rows)]));
+  main.querySelector("h1").focus();
+}
+
+async function showStats(route, signal) {
+  const filter = el("input", { id: "repo", type: "search", value: route.repository, placeholder: "owner/name", autocomplete: "off" });
+  const form = el("form", { className: "filter" }, [el("label", { for: "repo", text: "Repository" }), filter, el("button", { type: "submit", text: "Show" })]);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    location.hash = routeHash({ view: "stats", repository: filter.value.trim() });
+  });
+  const summary = el("dl", { className: "stats" });
+  const reasons = el("div", { className: "table-wrap" });
+  const costTable = el("div", { className: "table-wrap" });
+  const adviceTable = el("div", { className: "table-wrap" });
+  main.replaceChildren(
+    heading("Stats"),
+    form,
+    summary,
+    el("h2", { text: "Wait reasons" }),
+    reasons,
+    el("h2", { text: "Cost by job" }),
+    costTable,
+    el("h2", { text: "Resize advice" }),
+    adviceTable,
+  );
+  const query = route.repository ? "?repository=" + encodeURIComponent(route.repository) : "";
+  const report = await api("/api/stats" + query, { signal: signal });
+  const w = report.waits || { count: 0, p50Ms: 0, p95Ms: 0, maxMs: 0, countsByReason: {} };
+  const c = report.cost || { totalUsd: 0, byJob: {} };
+  const stat = (label, value) => el("div", {}, [el("dt", { text: label }), el("dd", { text: value })]);
+  summary.replaceChildren(
+    stat("Waits", String(w.count)),
+    stat("Wait p50 / p95", formatDuration(w.p50Ms) + " / " + formatDuration(w.p95Ms)),
+    stat("Wait max", formatDuration(w.maxMs)),
+    stat("Total cost", formatUsd(c.totalUsd) || "$0.00"),
+  );
+  const reasonEntries = Object.entries(w.countsByReason || {}).filter(([, v]) => v > 0);
+  reasons.replaceChildren(reasonEntries.length === 0
+    ? el("p", { className: "muted", text: "No waits recorded." })
+    : el("table", {}, [
+        el("thead", {}, [el("tr", {}, ["Reason", "Count"].map((t) => el("th", { scope: "col", text: t })))]),
+        el("tbody", {}, reasonEntries.map(([k, v]) => el("tr", {}, [el("td", { text: k }), el("td", { text: String(v) })]))),
+      ]));
+  const costEntries = Object.entries(c.byJob || {}).sort((a, b) => b[1] - a[1]);
+  costTable.replaceChildren(costEntries.length === 0
+    ? el("p", { className: "muted", text: "No job costs recorded." })
+    : el("table", {}, [
+        el("thead", {}, [el("tr", {}, ["Job", "Cost"].map((t) => el("th", { scope: "col", text: t })))]),
+        el("tbody", {}, costEntries.map(([jobId, usd]) => el("tr", {}, [el("td", { text: jobId }), el("td", { text: formatUsd(usd) })]))),
+      ]));
+  const adviceEntries = Object.entries(report.advice || {});
+  adviceTable.replaceChildren(adviceEntries.length === 0
+    ? el("p", { className: "muted", text: "No resize recommendations." })
+    : el("table", {}, [
+        el("thead", {}, [el("tr", {}, ["Job", "Current", "Recommended", "p95 CPU", "p95 Mem", "Reason"].map((t) => el("th", { scope: "col", text: t })))]),
+        el("tbody", {}, adviceEntries.map(([jobId, adv]) => el("tr", {}, [
+          el("td", { text: jobId }),
+          el("td", { text: adv.current }),
+          el("td", { text: adv.recommended }),
+          el("td", { text: adv.p95CpuPct + "%" }),
+          el("td", { text: adv.p95MemPct + "%" }),
+          el("td", { text: adv.reason }),
+        ]))),
+      ]));
+  main.querySelector("h1").focus();
+}
+
+const AUDIT_ACTIONS = [
+  "", "dispatch", "cancel", "rerun", "approve", "resolve", "release", "shell",
+  "secret_set", "secret_delete", "oidc_mint", "deploy_gate",
+];
+
+async function showAudit(route, signal) {
+  const repoInput = el("input", { id: "audit-repo", type: "search", value: route.repository, placeholder: "owner/name", autocomplete: "off" });
+  const actionSelect = el("select", { id: "audit-action" }, AUDIT_ACTIONS.map((a) => {
+    const opt = el("option", { value: a, text: a === "" ? "All actions" : a });
+    if (a === route.action) opt.selected = true;
+    return opt;
+  }));
+  const form = el("form", { className: "filter" }, [
+    el("label", { for: "audit-repo", text: "Repository" }),
+    repoInput,
+    el("label", { for: "audit-action", text: "Action" }),
+    actionSelect,
+    el("button", { type: "submit", text: "Show" }),
+  ]);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    location.hash = routeHash({ view: "audit", repository: repoInput.value.trim(), action: actionSelect.value });
+  });
+  const table = el("div", { className: "table-wrap" });
+  main.replaceChildren(heading("Audit"), form, table);
+  const params = new URLSearchParams();
+  if (route.repository) params.set("repository", route.repository);
+  if (route.action) params.set("action", route.action);
+  const query = params.toString() ? "?" + params.toString() : "";
+  const reply = await api("/api/audit" + query, { signal: signal });
+  const entries = reply.entries || [];
+  const head = el("tr", {}, ["Time", "Actor", "Action", "Repository", "Target", "Detail"].map((t) => el("th", { scope: "col", text: t })));
+  const rows = entries.map((e) => el("tr", {}, [
+    el("td", { text: clock(e.at) }),
+    el("td", { text: e.actor }),
+    el("td", { text: e.action }),
+    el("td", { text: e.repository || "" }),
+    el("td", { text: e.target || "" }),
+    el("td", { text: e.detail || "" }),
+  ]));
+  table.replaceChildren(entries.length === 0
+    ? el("p", { className: "muted", text: "No audit entries." })
     : el("table", {}, [el("thead", {}, [head]), el("tbody", {}, rows)]));
   main.querySelector("h1").focus();
 }

@@ -1,12 +1,14 @@
 import { randomUUID } from "node:crypto"
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises"
-import { tmpdir } from "node:os"
+import { homedir, tmpdir } from "node:os"
 import { join } from "node:path"
 import { onPath } from "./archive.ts"
 import { readConfig } from "./config.ts"
 import { evaluateMain } from "./evaluate.ts"
+import { tuneDisk } from "./fastdisk.ts"
 import { EXIT, Exit } from "./exit.ts"
 import { runJob } from "./job.ts"
+import { noCopyOnWrite } from "./nocow.ts"
 import { killAll } from "./process.ts"
 import { Redactor } from "./redact.ts"
 import { Spool } from "./spool.ts"
@@ -20,10 +22,26 @@ import { claimJob } from "./wire.ts"
  */
 async function main(): Promise<number> {
   const config = readConfig(process.env)
-  if (config.mode === "evaluate") return evaluateMain(config)
+  if (config.mode === "evaluate") {
+    await noCopyOnWrite([tmpdir(), config.workdir, homedir()])
+    return evaluateMain(config)
+  }
+  // Pre-claim: overlap VM sysctl + root remount,compress=no with the claim round trip; tmpfs mounts wait for the claim's flags.
+  const preTune = tuneDisk(process.env, { tmpInMemory: false, workspaceInMemory: false })
   const claim = await claimJob(config.url, config.claimToken, randomUUID(), Date.now())
+  await preTune
+  const tuned = await tuneDisk(process.env, {
+    ...(claim.job.tmpInMemory !== undefined ? { tmpInMemory: claim.job.tmpInMemory } : {}),
+    ...(claim.job.workspaceInMemory !== undefined ? { workspaceInMemory: claim.job.workspaceInMemory } : {}),
+    workdir: config.workdir,
+    isBuilder: claim.base?.build === true,
+  })
+  // Cache and disk archives can be gigabytes, more than a /tmp held in memory may take: they stay on the disk, and
+  // that folder gets copy-on-write turned off like the rest.
+  const scratch = tuned.tmpInMemory ? "/var/tmp" : tmpdir()
+  await noCopyOnWrite([...new Set([scratch, tmpdir()]), config.workdir, homedir()])
 
-  const spoolDir = config.spoolDir ?? (await mkdtemp(join(tmpdir(), "cf-ci-")))
+  const spoolDir = config.spoolDir ?? (await mkdtemp(join(scratch, "cf-ci-")))
   await mkdir(spoolDir, { recursive: true })
   await mkdir(config.workdir, { recursive: true })
   const abort = new AbortController()

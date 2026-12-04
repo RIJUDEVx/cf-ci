@@ -1,3 +1,4 @@
+import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import { ExprNode } from "./expr.ts"
 import { BundleDigest, NodeId } from "./ids.ts"
@@ -6,18 +7,19 @@ export const PlanExpr = ExprNode
 
 export const PlanStep = Schema.Union([
   /** argv; `Expr` parts are whole arguments, so nothing is ever spliced into a shell line */
-  Schema.TaggedStruct("Exec", { id: NodeId, argv: Schema.Array(PlanExpr), when: PlanExpr, cwd: Schema.optionalKey(Schema.String) }),
-  Schema.TaggedStruct("Shell", { id: NodeId, script: Schema.String, args: Schema.Array(PlanExpr), when: PlanExpr }),
+  Schema.TaggedStruct("Exec", { id: NodeId, argv: Schema.Array(PlanExpr), when: PlanExpr, cwd: Schema.optionalKey(Schema.String), group: Schema.optionalKey(Schema.Int) }),
+  Schema.TaggedStruct("Shell", { id: NodeId, script: Schema.String, args: Schema.Array(PlanExpr), when: PlanExpr, group: Schema.optionalKey(Schema.Int) }),
   /** An Effect program. The control plane knows its name and wire schemas, never its code. */
   Schema.TaggedStruct("Program", {
     id: NodeId,
     input: Schema.Record(Schema.String, PlanExpr),
     success: Schema.JsonObject, // JSON Schema; the reducer validates reported outputs against it
     when: PlanExpr,
+    group: Schema.optionalKey(Schema.Int),
   }),
-  Schema.TaggedStruct("ArtifactPut", { id: NodeId, name: Schema.String, path: PlanExpr, when: PlanExpr, report: Schema.optionalKey(Schema.Literals(["junit", "sarif"])) }),
-  Schema.TaggedStruct("ArtifactGet", { id: NodeId, from: PlanExpr, to: Schema.String, when: PlanExpr }),
-  Schema.TaggedStruct("Summary", { id: NodeId, markdown: PlanExpr, when: PlanExpr }),
+  Schema.TaggedStruct("ArtifactPut", { id: NodeId, name: Schema.String, path: PlanExpr, when: PlanExpr, report: Schema.optionalKey(Schema.Literals(["junit", "sarif"])), group: Schema.optionalKey(Schema.Int) }),
+  Schema.TaggedStruct("ArtifactGet", { id: NodeId, from: PlanExpr, to: Schema.String, when: PlanExpr, group: Schema.optionalKey(Schema.Int) }),
+  Schema.TaggedStruct("Summary", { id: NodeId, markdown: PlanExpr, when: PlanExpr, group: Schema.optionalKey(Schema.Int) }),
 ])
 
 export const PlanSecret = Schema.Union([
@@ -86,12 +88,24 @@ export const PlanJob = Schema.Struct({
   /** Build-tool caches served by the control plane over the lease: Turborepo's HTTP protocol first. */
   remoteCache: Schema.Array(Schema.Literals(["turbo"])),
   caches: Schema.Array(Schema.Struct({ name: Schema.String, key: PlanExpr, restore: Schema.Array(Schema.String), paths: Schema.Array(Schema.String) })),
+  /** Absent in plans saved before disks existed: those decode with none. */
+  disks: Schema.Array(Schema.Struct({ name: Schema.String, path: Schema.String })).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  /** JUnit report globs the runner reads after the job (pass or fail) to time the suite. Absent in older plans: those send nothing. */
+  junit: Schema.Array(Schema.String).pipe(Schema.withDecodingDefaultKey(Effect.succeed([]))),
+  /** Narrows what trust allows, never widens it. Absent in older plans: those decode as read-write. */
+  cache: Schema.Literals(["read-write", "read", "write", "none"]).pipe(Schema.withDecodingDefaultKey(Effect.succeed("read-write" as const))),
   secrets: Schema.Array(PlanSecret),
   env: Schema.Record(Schema.String, PlanExpr),
   network: PlanNetwork,
   github: Schema.Record(Schema.String, Schema.Literals(["read", "write"])), // installation token ask
   privileged: Schema.Boolean,
   continueOnError: Schema.Boolean,
+  /** Present and true: steps keep fsync. Absent: the runner turns fsync into nothing (the disk is thrown away). */
+  durableWrites: Schema.optionalKey(Schema.Boolean),
+  workspaceInMemory: Schema.optionalKey(Schema.Boolean),
+  tmpInMemory: Schema.optionalKey(Schema.Boolean),
+  holdOnFailureMillis: Schema.optionalKey(Schema.Int),
+  previewPort: Schema.optionalKey(Schema.Int),
   timeoutMillis: Schema.Int,
   steps: Schema.Array(PlanStep),
   source: Schema.Struct({ file: Schema.String, line: Schema.Int }), // for annotations
@@ -110,6 +124,7 @@ export const PlanTrigger = Schema.Union([
   Schema.TaggedStruct("Deployment", { environments: Schema.Array(Schema.String) }),
   Schema.TaggedStruct("Webhook", { name: Schema.String }),
   Schema.TaggedStruct("Pipeline", { name: Schema.String, conclusions: Schema.Array(Schema.String) }),
+  Schema.TaggedStruct("MergeGroup", { branches: Schema.Array(Schema.String) }),
 ])
 
 export const PlanPipeline = Schema.Struct({

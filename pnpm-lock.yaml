@@ -229,6 +229,10 @@ importers:
       effect:
         specifier: 'catalog:'
         version: 4.1.7
+    devDependencies:
+      '@cloudflare/workers-types':
+        specifier: 'catalog:'
+        version: 5.20261129.1
 
   packages/api:
     dependencies:
@@ -254,6 +258,9 @@ importers:
       '@cf-ci/api':
         specifier: workspace:*
         version: link:../api
+      '@cf-ci/vault':
+        specifier: workspace:*
+        version: link:../vault
       '@effect/platform-node':
         specifier: 'catalog:'
         version: 4.1.7(effect@4.1.7)(redis@6.4.0)
@@ -331,13 +338,25 @@ importers:
       '@cf-ci/run':
         specifier: workspace:*
         version: link:../run
+      '@cf-ci/vault':
+        specifier: workspace:*
+        version: link:../vault
       effect:
         specifier: 'catalog:'
         version: 4.1.7
     devDependencies:
+      '@cf-ci/pipeline':
+        specifier: workspace:*
+        version: link:../pipeline
       '@cloudflare/workers-types':
         specifier: 'catalog:'
         version: 5.20261129.1
+
+  packages/vault:
+    dependencies:
+      effect:
+        specifier: 'catalog:'
+        version: 4.1.7
 
 packages:
 

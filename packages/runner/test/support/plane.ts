@@ -48,6 +48,12 @@ export class Plane {
   readonly puts: StoredPut[] = []
   /** Every `/sync` request received, including the ones whose reply was dropped. */
   syncRequests = 0
+  /** Batches answered to a dynamic split's asks, in order. An ask on an empty list answers `done`. */
+  readonly batches: Array<{ readonly files: ReadonlyArray<string>; readonly values: Record<string, unknown> }> = []
+  /** Every batch ask received, by request id, in order: a resend repeats the id. */
+  readonly batchAsks: Array<string> = []
+  readonly #batchAnswers = new Map<string, unknown>()
+  #batchId = 0
   /** Replies to drop: the request is processed, then the connection is closed with no reply. */
   dropReplies = 0
   cancel = false
@@ -58,6 +64,11 @@ export class Plane {
   /** While true, `/sync` answers 410: the lease is gone. */
   leaseLost = false
   baseSaved: boolean | undefined
+  workspaceSaved: boolean | undefined
+  release = false
+  readonly oidcRequests: Array<{ readonly aud: string }> = []
+  oidcTokenValue: string | undefined
+  oidcError: string | undefined
 
   constructor(claimToken: string, reply: ClaimReply) {
     this.#claimToken = claimToken
@@ -149,6 +160,7 @@ export class Plane {
     if (url.pathname === "/attempt/a1/evaluate/result" && req.method === "POST") return this.#evaluateResult(bearer, body, res)
     if (url.pathname.startsWith("/attempt/a1/bundle/") && req.method === "GET") return this.#serveBundle(url, bearer, res)
     if (url.pathname === "/attempt/a1/sync" && req.method === "POST") return this.#sync(bearer, body, req, res)
+    if (url.pathname === "/attempt/a1/oidc" && req.method === "POST") return this.#oidc(bearer, body, res)
     if (url.pathname.startsWith("/upload/") && req.method === "PUT") return this.#upload(url, body, res)
     if (url.pathname.startsWith("/cache/") && req.method === "GET") return this.#serveCache(url, res)
     if (url.pathname.startsWith("/git/")) return this.#git(url, req, body, res)
@@ -207,13 +219,37 @@ export class Plane {
       req.socket.destroy()
       return
     }
+    // A dynamic split's ask: the first request id takes the next batch and keeps it, so a resend answers the same one.
+    const answer = request.batch === undefined ? undefined : this.#batch(request.batch.request)
     respondJson(res, 200, {
       acked: this.events.length,
       leaseMillis: this.#reply.leaseMillis,
       uploads,
       cancel: this.cancel,
       ...(this.baseSaved === undefined ? {} : { baseSaved: this.baseSaved }),
+      ...(this.workspaceSaved === undefined ? {} : { workspaceSaved: this.workspaceSaved }),
+      ...(this.release ? { release: true } : {}),
+      ...(answer === undefined ? {} : { batch: answer }),
     })
+  }
+
+  #oidc(bearer: string | undefined, body: Buffer, res: ServerResponse): void {
+    if (bearer !== `Bearer ${this.#reply.leaseToken}`) return void respond(res, 401)
+    const parsed = JSON.parse(body.toString("utf8")) as { readonly aud?: unknown }
+    const aud = typeof parsed.aud === "string" ? parsed.aud : ""
+    this.oidcRequests.push({ aud })
+    if (this.oidcError !== undefined) return void respondJson(res, 403, { error: this.oidcError })
+    respondJson(res, 200, { token: this.oidcTokenValue ?? `oidc-token-for:${aud}` })
+  }
+
+  #batch(request: string): unknown {
+    this.batchAsks.push(request)
+    const known = this.#batchAnswers.get(request)
+    if (known !== undefined) return known
+    const next = this.batches.shift()
+    const answer = next === undefined ? { done: true } : { id: ++this.#batchId, files: [...next.files], values: next.values }
+    this.#batchAnswers.set(request, answer)
+    return answer
   }
 
   #upload(url: URL, body: Buffer, res: ServerResponse): void {

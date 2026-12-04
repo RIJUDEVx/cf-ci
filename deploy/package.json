@@ -1,1 +1,15 @@
-{ "name": "@cf-ci/deploy", "private": true, "type": "module", "dependencies": { "@alchemy.run/cloudflare": "catalog:", "@cf-ci/server": "workspace:*", "@effect/platform-node": "catalog:", "alchemy": "catalog:", "effect": "catalog:" } }
+{
+  "name": "@cf-ci/deploy",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@alchemy.run/cloudflare": "catalog:",
+    "@cf-ci/server": "workspace:*",
+    "@effect/platform-node": "catalog:",
+    "alchemy": "catalog:",
+    "effect": "catalog:"
+  },
+  "devDependencies": {
+    "@cloudflare/workers-types": "catalog:"
+  }
+}

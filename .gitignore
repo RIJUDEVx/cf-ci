@@ -5,8 +5,9 @@ dist
 *.log
 .env*
 .secrets
-spikes/*/node_modules
 packages/server/src/generated
 .envrc.local
 .private
-spikes
+
+__pycache__/
+*.pyc

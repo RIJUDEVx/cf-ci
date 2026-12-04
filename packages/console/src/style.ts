@@ -70,6 +70,10 @@ ol, ul { padding-left: 0; list-style: none; margin: 0; }
 .job .actions { margin-top: 0.3rem; }
 .job p { font-size: 0.85rem; }
 .badge { font-size: 0.8rem; border: 1px solid var(--accent); color: var(--accent); border-radius: 999px; padding: 0 0.5rem; }
+.badge-warn { border-color: var(--warn); color: var(--warn); }
+.run-timeline { font-size: 0.85rem; overflow-wrap: anywhere; }
+.shell-form { display: flex; flex-wrap: wrap; gap: 0.4rem; margin: 0.4rem 0; align-items: center; }
+.shell-out { margin: 0.4rem 0 0; padding: 0.5rem 0.6rem; background: var(--code); border: 1px solid var(--line); border-radius: 6px; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.8rem; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
 .steps { display: flex; flex-wrap: wrap; gap: 0.35rem; margin: 0.4rem 0; }
 .step { display: inline-flex; gap: 0.4rem; align-items: center; font-size: 0.85rem; min-height: 1.8rem; padding: 0.15rem 0.5rem; }
 .log-head { display: flex; flex-wrap: wrap; gap: 0.5rem; align-items: center; }

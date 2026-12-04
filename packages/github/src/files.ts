@@ -5,6 +5,7 @@ import { sha256Hex } from "./sha256.ts"
 export interface FilesOracle {
   readonly hash: (globs: ReadonlyArray<string>) => string
   readonly changed: (globs: ReadonlyArray<string>, except: ReadonlyArray<string>) => boolean
+  readonly list: (globs: ReadonlyArray<string>) => ReadonlyArray<string> | null
 }
 
 /** A recursive git tree listing for `commit`. `truncated` is GitHub's flag; it is never hidden. */
@@ -49,5 +50,15 @@ export const filesOracle = (input: { readonly tree: TreeListing; readonly change
     const include = compileGlobs(globs)
     const exclude = compileGlobs(except)
     return input.changed.paths.some((p) => anyMatch(include, p) && !anyMatch(exclude, p))
+  },
+  // Same match semantics as `hash`, but the paths themselves, sorted. null when the list would be partial (a
+  // truncated tree, or more than 10,000 matches): a split over part of the tests would pass without running the rest.
+  list: (globs) => {
+    if (input.tree.truncated) return null
+    const compiled = compileGlobs(globs)
+    const paths = input.tree.entries
+      .filter((e) => (e.type === "blob" || e.type === "commit") && anyMatch(compiled, e.path))
+      .map((e) => e.path)
+    return paths.length > 10_000 ? null : paths.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
   },
 })

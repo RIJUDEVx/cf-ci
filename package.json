@@ -8,10 +8,10 @@
     "node": ">=24"
   },
   "scripts": {
-    "check-types": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/server/tsconfig.json",
+    "check-types": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/server/tsconfig.json && tsc --noEmit -p deploy/tsconfig.json",
     "test": "vitest run",
     "check": "pnpm check-types && pnpm test",
-    "build": "node tooling/build-assets.mjs"
+    "build": "pnpm --filter @cf-ci/server build:assets"
   },
   "devDependencies": {
     "@types/node": "catalog:",

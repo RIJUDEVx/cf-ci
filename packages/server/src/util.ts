@@ -21,3 +21,19 @@ export const sameText = (a: string, b: string): boolean => {
   return x.length === y.length && crypto.subtle.timingSafeEqual(x, y)
 }
 export const message = (e: unknown): string => (e instanceof Error ? e.message : String(e)).slice(0, 500)
+
+/** The whole body, or undefined as soon as it is over `max`: the length a caller declares is only a hint. */
+export const bounded = async (request: Request, max: number): Promise<Uint8Array | undefined> => {
+  if (Number(request.headers.get("content-length") ?? "0") > max) return undefined
+  const parts: Uint8Array[] = []
+  let size = 0
+  for await (const part of (request.body ?? []) as AsyncIterable<Uint8Array>) {
+    size += part.length
+    if (size > max) return undefined
+    parts.push(part)
+  }
+  const out = new Uint8Array(size)
+  let at = 0
+  for (const p of parts) { out.set(p, at); at += p.length }
+  return out
+}

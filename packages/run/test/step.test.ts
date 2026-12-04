@@ -473,6 +473,104 @@ describe("retries and timeouts", () => {
     expect(s.instances[0]?.state).toMatchObject({ _tag: "Finished", status: "failure" })
   })
 
+  it("Flaky failure with failureRetries 0 retries once, capped at 2 s, then fails", () => {
+    const jobs = [
+      makeJob("a", {
+        effect: {
+          _tag: "Restartable",
+          infrastructureRetries: 0,
+          failureRetries: 0,
+          retryTags: [],
+          backoffMillis: 30_000,
+        },
+      }),
+    ]
+    const { plan, ctx, state } = boot(jobs)
+    const run = (s: typeof state, attempt: string, now: number) => {
+      let x = apply(plan, s, { _tag: "Launched", attempt: attempt as AttemptId, sandbox: {} }, now, ctx).state
+      x = apply(plan, x, { _tag: "Claimed", attempt: attempt as AttemptId, leaseUntil: 999_999_999 }, now, ctx).state
+      return apply(
+        plan,
+        x,
+        { _tag: "Reported", attempt: attempt as AttemptId, report: report("failure", {}, "Flaky") },
+        now,
+        ctx,
+      )
+    }
+    const r1 = run(state, "run1.a..1", 10)
+    expect(r1.state.instances[0]?.state).toMatchObject({ _tag: "Attempting" })
+    // Capped at 2 s, not the job's 30 s backoff.
+    expect(launchAttempts(apply(plan, r1.state, { _tag: "Tick" }, 10 + 1_999, ctx).commands)).toEqual([])
+    const due = apply(plan, r1.state, { _tag: "Tick" }, 10 + 2_000, ctx)
+    expect(launchAttempts(due.commands)).toEqual(["run1.a..2"])
+    // The second Flaky failure is a plain failure: no third attempt.
+    const r2 = run(due.state, "run1.a..2", 20)
+    expect(r2.state.instances[0]?.state).toMatchObject({ _tag: "Finished", status: "failure" })
+    expect(launchAttempts(r2.commands)).toEqual([])
+  })
+
+  it("non-Flaky failure with failureRetries 0 fails at once", () => {
+    const jobs = [
+      makeJob("a", {
+        effect: {
+          _tag: "Restartable",
+          infrastructureRetries: 0,
+          failureRetries: 0,
+          retryTags: [],
+          backoffMillis: 1_000,
+        },
+      }),
+    ]
+    const { plan, ctx, state } = boot(jobs)
+    let s = apply(plan, state, { _tag: "Launched", attempt: "run1.a..1" as AttemptId, sandbox: {} }, 1, ctx).state
+    s = apply(plan, s, { _tag: "Claimed", attempt: "run1.a..1" as AttemptId, leaseUntil: 999_999_999 }, 1, ctx).state
+    const r = apply(
+      plan,
+      s,
+      { _tag: "Reported", attempt: "run1.a..1" as AttemptId, report: report("failure", {}, "boom") },
+      1,
+      ctx,
+    )
+    expect(r.state.instances[0]?.state).toMatchObject({ _tag: "Finished", status: "failure" })
+  })
+
+  it("Flaky retry does not consume failuresUsed", () => {
+    const jobs = [
+      makeJob("a", {
+        effect: {
+          _tag: "Restartable",
+          infrastructureRetries: 0,
+          failureRetries: 1,
+          retryTags: [],
+          backoffMillis: 1_000,
+        },
+      }),
+    ]
+    const { plan, ctx, state } = boot(jobs)
+    const run = (s: typeof state, attempt: string, tag: string, now: number) => {
+      let x = apply(plan, s, { _tag: "Launched", attempt: attempt as AttemptId, sandbox: {} }, now, ctx).state
+      x = apply(plan, x, { _tag: "Claimed", attempt: attempt as AttemptId, leaseUntil: 999_999_999 }, now, ctx).state
+      return apply(
+        plan,
+        x,
+        { _tag: "Reported", attempt: attempt as AttemptId, report: report("failure", {}, tag) },
+        now,
+        ctx,
+      )
+    }
+    const r1 = run(state, "run1.a..1", "Flaky", 10)
+    expect(r1.state.instances[0]?.state).toMatchObject({ _tag: "Attempting" })
+    const tick2 = apply(plan, r1.state, { _tag: "Tick" }, 10 + 1_000, ctx)
+    expect(launchAttempts(tick2.commands)).toEqual(["run1.a..2"])
+    const s2 = tick2.state
+    // The ordinary retry budget is still intact after the flaky one.
+    const r2 = run(s2, "run1.a..2", "boom", 20)
+    expect(r2.state.instances[0]?.state).toMatchObject({ _tag: "Attempting" })
+    const s3 = apply(plan, r2.state, { _tag: "Tick" }, 20 + 1_000, ctx).state
+    const r3 = run(s3, "run1.a..3", "boom", 30)
+    expect(r3.state.instances[0]?.state).toMatchObject({ _tag: "Finished", status: "failure" })
+  })
+
   it("deadline is claimed-at plus min(timeout, grant max); Restartable fails, Once goes Unknown", () => {
     const jobs = [
       makeJob("fast", { timeoutMillis: 5_000 }),

@@ -5,6 +5,7 @@ import { basename, join, relative, resolve, sep } from "node:path"
 import * as esbuild from "esbuild"
 import { hostSource } from "./host-source.ts"
 import { spawnGroup, terminateGroup } from "./process.ts"
+import { gatewayTrust } from "./trust.ts"
 
 /**
  * Packages every bundle takes from the runner's home, never from the repository: one copy of each, bundled once,
@@ -168,7 +169,7 @@ export function toolEnvironment(source: NodeJS.ProcessEnv): Record<string, strin
     const value = source[name]
     if (value !== undefined) env[name] = value
   }
-  return env
+  return Object.assign(env, gatewayTrust(source))
 }
 
 export function digestOf(bytes: Uint8Array): string {

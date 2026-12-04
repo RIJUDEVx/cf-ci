@@ -3,7 +3,7 @@ import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import { canonicalJson, decodePlan, Plan } from "@cf-ci/plan"
 import type { BundleDigest } from "@cf-ci/plan"
-import { describe, Repository } from "@cf-ci/pipeline"
+import { describe, Expr, Job, Pipeline, Repository, Step, Trigger } from "@cf-ci/pipeline"
 import { gate, release } from "./paper.test.ts"
 
 // The paper-test repository (a monorepo's gate and deploy conditions)
@@ -35,5 +35,54 @@ suite("paper-test round trip", () => {
     expect(jobs).toContain("Quality Gate/gate-shop")
     expect(jobs).toContain("release/ship-shop-qa")
     expect(jobs).toContain("release/same-tree-verdict")
+  })
+
+  it("roundtrips MergeGroup trigger and omits unset new job fields from canonical JSON", async () => {
+    const makeMg = (workspaceInMemory?: boolean) =>
+      Pipeline.make(
+        "mg",
+        { on: [Trigger.mergeGroup({ branches: ["main"] }), Trigger.mergeGroup()] },
+        ({ event }) => Job.make("check", {
+          when: Expr.eq(event.kind, "merge_group"),
+          ...(workspaceInMemory === undefined ? {} : { workspaceInMemory }),
+        }, Step.sh`echo ok`),
+      )
+    const descBase = await Effect.runPromise(describe(Repository.make({ pipelines: [makeMg()], reads: [] }), { files: {}, bundle }))
+    const descFalse = await Effect.runPromise(describe(Repository.make({ pipelines: [makeMg(false)], reads: [] }), { files: {}, bundle }))
+
+    const bytesBase = new TextEncoder().encode(canonicalJson(Schema.encodeSync(Plan)(descBase.plan) as unknown))
+    const bytesFalse = new TextEncoder().encode(canonicalJson(Schema.encodeSync(Plan)(descFalse.plan) as unknown))
+    expect(Buffer.from(bytesFalse).toString()).toBe(Buffer.from(bytesBase).toString())
+
+    const decoded = await Effect.runPromise(decodePlan(bytesBase))
+    expect(decoded.plan.pipelines[0]?.on).toEqual([
+      { _tag: "MergeGroup", branches: ["main"] },
+      { _tag: "MergeGroup", branches: [] },
+    ])
+    const job = decoded.plan.pipelines[0]?.jobs[0]
+    expect(job?.workspaceInMemory).toBeUndefined()
+    expect(job?.tmpInMemory).toBeUndefined()
+    expect(job?.holdOnFailureMillis).toBeUndefined()
+    expect(job?.previewPort).toBeUndefined()
+  })
+
+  it("roundtrips workspaceInMemory, tmpInMemory, holdOnFailure, and previewPort", async () => {
+    const p = Pipeline.make(
+      "debug",
+      { on: [Trigger.manual()] },
+      () => Job.make(
+        "dev",
+        { workspaceInMemory: true, tmpInMemory: false, holdOnFailure: "5 minutes", previewPort: 3000 },
+        Step.sh`echo hi`,
+      ),
+    )
+    const { plan } = await Effect.runPromise(describe(Repository.make({ pipelines: [p], reads: [] }), { files: {}, bundle }))
+    const bytes = new TextEncoder().encode(canonicalJson(Schema.encodeSync(Plan)(plan) as unknown))
+    const decoded = await Effect.runPromise(decodePlan(bytes))
+    const job = decoded.plan.pipelines[0]?.jobs[0]
+    expect(job?.workspaceInMemory).toBe(true)
+    expect(job?.tmpInMemory).toBe(false)
+    expect(job?.holdOnFailureMillis).toBe(300_000)
+    expect(job?.previewPort).toBe(3000)
   })
 })

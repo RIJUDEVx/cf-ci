@@ -7,12 +7,11 @@ import type {
   JobReport,
   Plan,
   PlanJob,
-  RunEvent,
 } from "@cf-ci/plan"
 import type { NodeId, PlanDigest, RunId } from "@cf-ci/plan"
 import { LaunchError, evaluate as planEvaluate } from "@cf-ci/plan"
 import { initial, step } from "../src/index.ts"
-import type { ExtendedRunState, StepCtx } from "../src/index.ts"
+import type { ExtendedRunState, RunInput, StepCtx } from "../src/index.ts"
 
 export const nid = (s: string): NodeId => s as NodeId
 export const rid = (s: string): RunId => s as RunId
@@ -23,9 +22,11 @@ export const lit = (value: Schema.Json): ExprNode => ({ _tag: "Literal", value }
 export const testFiles = (overrides?: {
   readonly hash?: (globs: ReadonlyArray<string>) => string
   readonly changed?: (globs: ReadonlyArray<string>, except: ReadonlyArray<string>) => boolean
+  readonly list?: (globs: ReadonlyArray<string>) => ReadonlyArray<string>
 }): StepCtx["files"] => ({
   hash: overrides?.hash ?? ((globs) => `hash:${globs.join(",")}`),
   changed: overrides?.changed ?? (() => true),
+  list: overrides?.list ?? (() => []),
 })
 
 /** The test context wires the REAL evaluator from `@cf-ci/plan`: the reducer
@@ -82,6 +83,9 @@ export const makeJob = (id: string, opts?: JobOpts): PlanJob => ({
   services: [],
   remoteCache: [],
   caches: [],
+  disks: [],
+  junit: [],
+  cache: "read-write",
   secrets: [],
   env: {},
   network: { _tag: "None" },
@@ -175,7 +179,7 @@ export const boot = (
 export const apply = (
   plan: Plan,
   state: ExtendedRunState,
-  event: RunEvent | { readonly _tag: "Tick" },
+  event: RunInput,
   now: number,
   ctx: StepCtx,
 ): { readonly state: ExtendedRunState; readonly commands: ReadonlyArray<unknown> } =>
@@ -204,7 +208,7 @@ export const instanceState = (
 ): ExtendedRunState["instances"][number]["state"] | undefined =>
   state.instances.find((e) => e.key.job === job && e.key.key === key)?.state
 
-export const launchError = (kind: "capacity" | "rate-limited" | "rejected" | "ambiguous" | "snapshot-gone"): LaunchError =>
+export const launchError = (kind: "full" | "capacity" | "rate-limited" | "rejected" | "ambiguous" | "snapshot-gone"): LaunchError =>
   new LaunchError({ kind, message: kind })
 
 export const report = (

@@ -7,6 +7,8 @@ export const PHASE = {
   base: "cf-ci/base",
   cacheRestore: "cf-ci/cache-restore",
   cacheSave: "cf-ci/cache-save",
+  /** A dynamic split: one line per batch, so the balance between machines is readable afterwards. */
+  batch: "cf-ci/batch",
 } as const
 
 export const nodeId = (id: string): typeof NodeId.Type => Schema.decodeUnknownSync(NodeId)(id)

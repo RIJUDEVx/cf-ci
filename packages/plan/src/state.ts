@@ -27,6 +27,8 @@ export const InstanceState = Schema.Union([
   Schema.TaggedStruct("Finished", { status: Schema.Literals(["success", "failure", "cancelled", "skipped"]), attempt: Schema.optionalKey(AttemptId), outputs: Schema.Record(Schema.String, Schema.Json), reusedFrom: Schema.optionalKey(Schema.String) }),
 ])
 
+export type InstanceState = typeof InstanceState.Type
+
 export const RunState = Schema.Struct({
   id: RunId,
   plan: PlanDigest,
@@ -58,7 +60,7 @@ export type RunEvent =
 /** Intentions. Written to the outbox in the same SQLite transaction as the state; each is idempotent by key. */
 export type Command =
   | { readonly _tag: "Evaluate"; readonly tree: string }
-  | { readonly _tag: "AcquireLock" | "ReleaseLock"; readonly lock: string; readonly holder: string }
+  | { readonly _tag: "AcquireLock" | "ReleaseLock"; readonly lock: string; readonly holder: string; readonly instance: InstanceKey }
   | { readonly _tag: "Lookup"; readonly instance: InstanceKey; readonly key: string }
   | { readonly _tag: "Remember"; readonly instance: InstanceKey; readonly key: string; readonly outputs: Readonly<Record<string, Schema.Json>> }
   | { readonly _tag: "Launch"; readonly attempt: AttemptId; readonly instance: InstanceKey }
@@ -71,5 +73,5 @@ export interface RunView { readonly seq: number; readonly run: RunId }
 export interface JobReport { readonly status: "success" | "failure" | "cancelled" | "timed-out"; readonly outputs: Readonly<Record<string, Schema.Json>>; readonly failure?: { readonly step: NodeId; readonly tag: string; readonly message: string } }
 
 /** Facts about the commit the control plane got from git before stepping; no I/O inside `evaluate`. */
-export interface FilesOracle { readonly hash: (globs: ReadonlyArray<string>) => string; readonly changed: (globs: ReadonlyArray<string>, except: ReadonlyArray<string>) => boolean }
+export interface FilesOracle { readonly hash: (globs: ReadonlyArray<string>) => string; readonly changed: (globs: ReadonlyArray<string>, except: ReadonlyArray<string>) => boolean; readonly list: (globs: ReadonlyArray<string>) => ReadonlyArray<string> | null }
 

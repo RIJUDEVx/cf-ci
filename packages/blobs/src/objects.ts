@@ -1,7 +1,7 @@
 import type { GetClaims, PutClaims } from "./token.ts"
 import { BlobError, assertSha256Hex, assertUploadId } from "./validate.ts"
 import { edgeCacheKey, errorJson, isEdgeCacheable, metaOf } from "./r2.ts"
-import type { Bucket, BucketHead, EdgeCache } from "./r2.ts"
+import type { Bucket, BucketBody, BucketHead, EdgeCache } from "./r2.ts"
 
 export const SINGLE_PUT_MAX_BYTES = 95 * 1024 * 1024
 
@@ -39,9 +39,18 @@ const parseRange = (header: string | null): Range | null | "invalid" => {
   return { offset, length: end - offset + 1 }
 }
 
+/** A range whose start is past the last byte is unsatisfiable (416). A
+ *  suffix always overlaps unless the object is empty. */
+const pastEnd = (range: Range, size: number): boolean =>
+  (range.offset < 0 ? Math.max(0, size + range.offset) : range.offset) >= size
+
 /** Serve one stored object: HEAD/GET, single ranges, ETag/304, optional
- *  edge cache. Stateless across requests, so any number of ranged downloads
- *  run in parallel. `mapMeta` adds content-derived response headers (turbo's
+ *  edge cache. Every GET costs one bucket `get` (HEAD costs one `head`);
+ *  only a present `if-none-match` adds a `head` first, because the binding
+ *  evaluates conditionals against R2's etag while responses carry a
+ *  content-derived one (`etagOf`), so the binding cannot do the 304 for us.
+ *  Stateless across requests, so any number of ranged downloads run in
+ *  parallel. `mapMeta` adds content-derived response headers (turbo's
  *  `x-artifact-*`) from stored custom metadata. */
 export const respondWithObject = async (
   bucket: Bucket,
@@ -72,31 +81,39 @@ export const respondWithObject = async (
     if (hit !== undefined) return hit
   }
 
-  const head = await bucket.head(object)
-  if (head === null) return errorJson(404, "not_found", "object not found")
-  const etag = etagOf(head)
-  const baseHeaders: Record<string, string> = {
-    etag,
-    "accept-ranges": "bytes",
-    "content-type": head.httpMetadata?.contentType ?? "application/octet-stream",
-    "content-length": String(head.size),
-  }
-  const extra = opts?.mapMeta?.(metaOf(head))
-  if (extra !== undefined) {
-    for (const [k, v] of Object.entries(extra)) {
-      if (v !== undefined) baseHeaders[k] = v
+  const mapMeta = opts?.mapMeta
+  const headersFor = (head: BucketHead, size: number): Record<string, string> => {
+    const headers: Record<string, string> = {
+      etag: etagOf(head),
+      "accept-ranges": "bytes",
+      "content-type": head.httpMetadata?.contentType ?? "application/octet-stream",
+      "content-length": String(size),
     }
+    const extra = mapMeta?.(metaOf(head))
+    if (extra !== undefined) {
+      for (const [k, v] of Object.entries(extra)) {
+        if (v !== undefined) headers[k] = v
+      }
+    }
+    return headers
   }
-  if (request.headers.get("if-none-match") === etag) {
-    return new Response(null, { status: 304, headers: { etag } })
+
+  const ifNoneMatch = request.headers.get("if-none-match")
+  if (ifNoneMatch !== null || method === "HEAD") {
+    // One head settles 304/HEAD/404. A GET with a stale etag falls through
+    // to the single get below (headers re-derived there, same values).
+    const head = await bucket.head(object)
+    if (head === null) return errorJson(404, "not_found", "object not found")
+    const etag = etagOf(head)
+    if (ifNoneMatch === etag) return new Response(null, { status: 304, headers: { etag } })
+    if (method === "HEAD") return new Response(null, { status: 200, headers: headersFor(head, head.size) })
   }
-  if (method === "HEAD") return new Response(null, { status: 200, headers: baseHeaders })
 
   if (rangeHeader === null) {
     const body = await bucket.get(object)
     if (body === null) return errorJson(404, "not_found", "object not found")
-    const response = new Response(body.body, { status: 200, headers: baseHeaders })
-    if (opts?.cache !== undefined && isEdgeCacheable(object, head.size)) {
+    const response = new Response(body.body, { status: 200, headers: headersFor(body, body.size) })
+    if (opts?.cache !== undefined && isEdgeCacheable(object, body.size)) {
       const cached = opts.cache.put(edgeCacheKey(object), response.clone())
       if (opts.waitUntil !== undefined) opts.waitUntil(cached)
       else await cached
@@ -104,19 +121,58 @@ export const respondWithObject = async (
     return response
   }
 
-  const start = rangeHeader.offset < 0 ? Math.max(0, head.size + rangeHeader.offset) : rangeHeader.offset
-  const length = rangeHeader.length === undefined ? head.size - start : Math.min(rangeHeader.length, head.size - start)
-  if (start >= head.size || length <= 0) {
+  const requested = rangeHeader.offset < 0
+    ? { suffix: -rangeHeader.offset }
+    : rangeHeader.length === undefined
+      ? { offset: rangeHeader.offset }
+      : { offset: rangeHeader.offset, length: rangeHeader.length }
+  let body: BucketBody | null
+  try {
+    body = await bucket.get(object, { range: requested })
+  } catch (error) {
+    // R2 throws for a start past the end (it has no status to return, only
+    // the object or an error; a missing key is the `null` below). The size
+    // for the 416 comes from one head on this rare path; anything else is
+    // not a range failure and keeps propagating.
+    const head = await bucket.head(object)
+    if (head === null) return errorJson(404, "not_found", "object not found")
+    if (!pastEnd(rangeHeader, head.size)) throw error
     return new Response(null, {
       status: 416,
-      headers: { "content-range": `bytes */${head.size}`, etag, "accept-ranges": "bytes" },
+      headers: { "content-range": `bytes */${head.size}`, etag: etagOf(head), "accept-ranges": "bytes" },
     })
   }
-  const body = await bucket.get(object, { range: { offset: start, length } })
   if (body === null) return errorJson(404, "not_found", "object not found")
+  const served = body.range
+  if (served === undefined) {
+    // A binding that answers an unsatisfiable range with the whole object
+    // instead of throwing lands here with no `range`: still a 416 when the
+    // start is past the end. A satisfiable range always comes back with
+    // `range` set, so anything else is the full body (a server may legally
+    // ignore Range), served as 200.
+    if (pastEnd(rangeHeader, body.size)) {
+      return new Response(null, {
+        status: 416,
+        headers: { "content-range": `bytes */${body.size}`, etag: etagOf(body), "accept-ranges": "bytes" },
+      })
+    }
+    return new Response(body.body, { status: 200, headers: headersFor(body, body.size) })
+  }
+  // R2 clamps the slice to the object: content-range and content-length
+  // describe what R2 served (`served`/`size`), never what was asked.
+  // The real binding carries all three fields, the unused ones undefined: `in` would say yes to each.
+  const { offset, length: count, suffix } = served
+  const start = suffix === undefined ? (offset ?? 0) : Math.max(0, body.size - suffix)
+  const length = suffix === undefined ? (count ?? body.size - start) : body.size - start
+  if (start >= body.size || length <= 0) {
+    return new Response(null, {
+      status: 416,
+      headers: { "content-range": `bytes */${body.size}`, etag: etagOf(body), "accept-ranges": "bytes" },
+    })
+  }
   return new Response(body.body, {
     status: 206,
-    headers: { ...baseHeaders, "content-range": `bytes ${start}-${start + length - 1}/${head.size}`, "content-length": String(length) },
+    headers: { ...headersFor(body, length), "content-range": `bytes ${start}-${start + length - 1}/${body.size}` },
   })
 }
 

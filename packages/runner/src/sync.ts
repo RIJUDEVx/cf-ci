@@ -1,6 +1,6 @@
 import * as Schema from "effect/Schema"
-import { SyncReply } from "@cf-ci/plan"
-import { endpoint, sleep } from "./wire.ts"
+import { SyncReply, type BatchReply } from "@cf-ci/plan"
+import { endpoint } from "./wire.ts"
 import type { Batch, Spool } from "./spool.ts"
 
 /** Most event bytes in one `/sync` request. */
@@ -13,12 +13,21 @@ const REQUEST_TIMEOUT_MILLIS = 30_000
 const URL_WAIT_MILLIS = 10 * 60_000
 const MAX_BACKOFF_MILLIS = 2_000
 
-export type PresignKind = "cache" | "artifact" | "workspace"
+export type PresignKind = "cache" | "artifact" | "workspace" | "disk"
+export interface PresignDelta {
+  readonly baseSha256?: string | undefined
+  readonly chainDepth?: number | undefined
+  readonly deleted?: ReadonlyArray<string> | undefined
+}
+
 export interface PresignEntry {
   readonly kind: PresignKind
   readonly name: string
   readonly sha256: string
   readonly bytes: number
+  readonly baseSha256?: string | undefined
+  readonly chainDepth?: number | undefined
+  readonly deleted?: ReadonlyArray<string> | undefined
 }
 
 export interface SyncerOptions {
@@ -48,12 +57,22 @@ export class Syncer {
   #backoff = TICK_MILLIS
   #stopped = false
   #loop: Promise<void> = Promise.resolve()
+  #woke = false
+  #sleepers: Array<() => void> = []
+  #drainWaiters: Array<() => void> = []
   #peakRss = 0
   readonly #presign = new Map<string, PresignEntry>()
   readonly #urls = new Map<string, string>()
   readonly #urlWaiters = new Map<string, Array<(url: string) => void>>()
+  #batchAsk: string | undefined
+  #batchWaiters: Array<(reply: BatchReply) => void> = []
   readonly #baseWaiters: Array<(saved: boolean) => void> = []
   #baseSaved: boolean | undefined
+  readonly #workspaceWaiters: Array<(saved: boolean) => void> = []
+  #workspaceSaved: boolean | undefined
+  #released = false
+  readonly #releaseWaiters: Array<() => void> = []
+  readonly #releaseListeners = new Set<() => void>()
 
   constructor(options: SyncerOptions) {
     this.#options = options
@@ -75,15 +94,25 @@ export class Syncer {
 
   async stop(): Promise<void> {
     this.#stopped = true
+    this.wake()
     await this.#loop
+  }
+
+  /**
+   * Ends the tick sleep at once. A wake that lands while a request is in flight sets a flag, so the
+   * next loop turn sends again right after the reply; it never resolves into a request of its own
+   * before the backoff deadline, so a failing server sees no hot loop.
+   */
+  wake(): void {
+    this.#woke = true
+    for (const wake of this.#sleepers.splice(0)) wake()
   }
 
   /** Resolves when every appended event is acknowledged and no upload is outstanding. */
   async drain(): Promise<void> {
     for (;;) {
-      const spool = this.#options.spool
-      if (this.#cursorSeq >= spool.appended && this.#presign.size === 0) return
-      await sleep(50)
+      if (this.#isDrained()) return
+      await new Promise<void>((resolve) => this.#drainWaiters.push(resolve))
     }
   }
 
@@ -91,16 +120,57 @@ export class Syncer {
    * Uploads a file under a presigned URL. The URL arrives in a `/sync` reply after the presign entry is sent,
    * so this waits for that reply. The entry stays outstanding (and is resent) until the PUT succeeds.
    */
-  async upload(kind: PresignKind, name: string, sha256: string, bytes: number, put: (url: string) => Promise<void>): Promise<void> {
+  async upload(
+    kind: PresignKind,
+    name: string,
+    sha256: string,
+    bytes: number,
+    put: (url: string) => Promise<void>,
+    delta?: PresignDelta,
+  ): Promise<void> {
     const key = presignKey(kind, name)
-    this.#presign.set(key, { kind, name, sha256, bytes })
+    this.#presign.set(key, {
+      kind,
+      name,
+      sha256,
+      bytes,
+      ...(delta?.baseSha256 !== undefined ? { baseSha256: delta.baseSha256 } : {}),
+      ...(delta?.chainDepth !== undefined ? { chainDepth: delta.chainDepth } : {}),
+      ...(delta?.deleted !== undefined ? { deleted: delta.deleted } : {}),
+    })
+    this.wake()
     // Whatever the outcome, the entry leaves the outstanding set: otherwise drain() would wait forever.
     try {
       await put(await this.#waitForUrl(key))
     } finally {
       this.#presign.delete(key)
       this.#urls.delete(key)
+      this.#checkDrain()
     }
+  }
+
+  /**
+   * Asks for the next batch of a dynamic split, over `/sync`: the ask is resent with the same request id until it is
+   * answered, and the reply for that id is always the same batch, so nothing is taken twice by a lost reply.
+   */
+  nextBatch(request: string, signal: AbortSignal): Promise<BatchReply> {
+    return new Promise((resolve, reject) => {
+      if (signal.aborted) return reject(new Error("batch ask aborted"))
+      const stop = (): void => {
+        this.#batchAsk = undefined
+        const index = this.#batchWaiters.indexOf(settle)
+        if (index >= 0) this.#batchWaiters.splice(index, 1)
+        reject(new Error("batch ask aborted"))
+      }
+      const settle = (reply: BatchReply): void => {
+        signal.removeEventListener("abort", stop)
+        resolve(reply)
+      }
+      this.#batchAsk = request
+      signal.addEventListener("abort", stop, { once: true })
+      this.#batchWaiters.push(settle)
+      this.wake()
+    })
   }
 
   /** Resolves with the base-saved verdict, or false if none arrives in time. */
@@ -112,6 +182,55 @@ export class Syncer {
         clearTimeout(timer)
         resolve(saved)
       })
+    })
+  }
+
+  /** Resolves with the workspace-saved verdict, or false if none arrives in time. */
+  waitWorkspaceSaved(timeoutMillis: number): Promise<boolean> {
+    if (this.#workspaceSaved !== undefined) return Promise.resolve(this.#workspaceSaved)
+    return new Promise((resolve) => {
+      const timer = setTimeout(() => resolve(false), timeoutMillis)
+      this.#workspaceWaiters.push((saved) => {
+        clearTimeout(timer)
+        resolve(saved)
+      })
+    })
+  }
+
+  /** Whether the control plane has released a held failed job. */
+  isReleased(): boolean {
+    return this.#released
+  }
+
+  /** Registers a callback that runs when `SyncReply.release` arrives (or immediately if already released). Returns an unsubscribe function. */
+  onRelease(cb: () => void): () => void {
+    if (this.#released) {
+      cb()
+      return () => undefined
+    }
+    this.#releaseListeners.add(cb)
+    return () => {
+      this.#releaseListeners.delete(cb)
+    }
+  }
+
+  /** Resolves true when `SyncReply.release` arrives, or false if `timeoutMillis` elapses first. */
+  waitForRelease(timeoutMillis?: number): Promise<boolean> {
+    if (this.#released) return Promise.resolve(true)
+    return new Promise((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const done = (): void => {
+        if (timer !== undefined) clearTimeout(timer)
+        resolve(true)
+      }
+      if (timeoutMillis !== undefined) {
+        timer = setTimeout(() => {
+          const index = this.#releaseWaiters.indexOf(done)
+          if (index >= 0) this.#releaseWaiters.splice(index, 1)
+          resolve(false)
+        }, timeoutMillis)
+      }
+      this.#releaseWaiters.push(done)
     })
   }
 
@@ -133,18 +252,52 @@ export class Syncer {
     while (!this.#stopped) {
       const now = Date.now()
       const spool = this.#options.spool
-      const pending = spool.flushedEvents > this.#cursorSeq || this.#presign.size > 0
+      const pending = spool.flushedEvents > this.#cursorSeq || this.#presign.size > 0 || this.#batchAsk !== undefined
       const heartbeatDue = now - this.#lastOk >= this.#leaseMillis / 3
-      if (now >= this.#nextTry && (pending || heartbeatDue)) await this.#once()
+      const woke = this.#woke
+      this.#woke = false
+      if (now >= this.#nextTry && (pending || heartbeatDue || woke)) {
+        await this.#once()
+        this.#checkDrain()
+        // Only a wake skips the tick. An upload keeps `pending` true for as long as it lasts.
+        if (this.#woke) continue
+      }
       const backlog = spool.flushedBytes - this.#cursorPosition
-      await sleep(backlog >= BATCH_BYTES ? 0 : TICK_MILLIS)
+      const wait = this.#nextTry - Date.now()
+      await this.#sleep(wait > 0 ? wait : backlog >= BATCH_BYTES ? 0 : TICK_MILLIS)
     }
+  }
+
+  #sleep(millis: number): Promise<void> {
+    if (millis <= 0) return Promise.resolve()
+    return new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        const index = this.#sleepers.indexOf(done)
+        if (index >= 0) this.#sleepers.splice(index, 1)
+        resolve()
+      }, millis)
+      const done = (): void => {
+        clearTimeout(timer)
+        resolve()
+      }
+      this.#sleepers.push(done)
+    })
+  }
+
+  #isDrained(): boolean {
+    return this.#cursorSeq >= this.#options.spool.appended && this.#presign.size === 0
+  }
+
+  #checkDrain(): void {
+    if (!this.#isDrained()) return
+    for (const wake of this.#drainWaiters.splice(0)) wake()
   }
 
   async #once(): Promise<void> {
     const { spool } = this.#options
     const batch = await spool.readBatch(this.#cursorPosition, BATCH_BYTES)
-    const body = encodeSync(this.#cursorSeq, batch, [...this.#presign.values()])
+    const asked = this.#batchAsk
+    const body = encodeSync(this.#cursorSeq, batch, [...this.#presign.values()], asked)
     this.#peakRss = Math.max(this.#peakRss, process.memoryUsage.rss())
     let response: Response
     try {
@@ -195,9 +348,23 @@ export class Syncer {
       for (const wake of waiters) wake(url)
     }
     if (reply.cancel) this.#options.onCancel()
+    if (reply.batch !== undefined) {
+      this.#batchAsk = undefined
+      for (const wake of this.#batchWaiters.splice(0)) wake(reply.batch)
+    }
     if (reply.baseSaved !== undefined) {
       this.#baseSaved = reply.baseSaved
       for (const wake of this.#baseWaiters.splice(0)) wake(reply.baseSaved)
+    }
+    if (reply.workspaceSaved !== undefined) {
+      this.#workspaceSaved = reply.workspaceSaved
+      for (const wake of this.#workspaceWaiters.splice(0)) wake(reply.workspaceSaved)
+    }
+    if (reply.release === true && !this.#released) {
+      this.#released = true
+      for (const wake of this.#releaseWaiters.splice(0)) wake()
+      for (const listener of [...this.#releaseListeners]) listener()
+      this.#releaseListeners.clear()
     }
   }
 
@@ -209,8 +376,8 @@ export class Syncer {
 
 const COMMA = Buffer.from(",")
 
-/** `{"seq":…,"events":[…],"presign":[…]}`, built from the spooled lines without re-encoding them. */
-function encodeSync(seq: number, batch: Batch, presign: ReadonlyArray<PresignEntry>): Buffer {
+/** `{"seq":…,"events":[…],"presign":[…],"batch":{…}}`, built from the spooled lines without re-encoding them. */
+function encodeSync(seq: number, batch: Batch, presign: ReadonlyArray<PresignEntry>, request: string | undefined): Buffer {
   const parts: Buffer[] = [Buffer.from(`{"seq":${seq},"events":[`)]
   let start = 0
   for (let index = 0; index < batch.count; index++) {
@@ -219,6 +386,6 @@ function encodeSync(seq: number, batch: Batch, presign: ReadonlyArray<PresignEnt
     parts.push(batch.data.subarray(start, end - 1))
     start = end
   }
-  parts.push(Buffer.from(`],"presign":${JSON.stringify(presign)}}`))
+  parts.push(Buffer.from(`],"presign":${JSON.stringify(presign)}${request === undefined ? "" : `,"batch":${JSON.stringify({ request })}`}}`))
   return Buffer.concat(parts)
 }

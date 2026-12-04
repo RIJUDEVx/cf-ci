@@ -65,6 +65,11 @@ describe("evaluate", () => {
     expect(bundle).toContain("sourceMappingURL=data:application/json;base64,")
   })
 
+  it("a value of the wrong type is a problem at its job, not a crash", { timeout: 60_000 }, async () => {
+    const outcome = await evaluate(treeWith({ "ci/index.ts": SIMPLE_CI.replace(/\{\}, Step/, "{ network: { _tag: 'Hosts', hosts: [['a.com']] } as never }, Step"), "package.json": "{}" }))
+    expect(outcome.ok ? "a plan" : outcome.problems[0]).toMatchObject({ file: "ci/index.ts", message: expect.stringContaining('["network"]["hosts"][0]') })
+  })
+
   it("a job's source names ci/ or a dependency, never the bundle's own path", { timeout: 60_000 }, async () => {
     const outcome = expectOk(await evaluate(treeWith({ "ci/index.ts": SIMPLE_CI, "package.json": "{}" })))
     const plan = JSON.parse(Buffer.from(outcome.plan).toString("utf8")) as { pipelines: Array<{ jobs: Array<{ source: { file: string } }> }> }
