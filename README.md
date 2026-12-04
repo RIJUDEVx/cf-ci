@@ -78,7 +78,7 @@ See [docs/operations.md](docs/operations.md) for configuration, API endpoints, a
 - [docs/operations.md](docs/operations.md) — running an install
 - [docs/architecture.md](docs/architecture.md) — how it works, for contributors
 - [docs/roadmap.md](docs/roadmap.md) — roadmap
-- [docs/inspired-by-blacksmith/](docs/inspired-by-blacksmith/) — our equivalents of the Blacksmith docs: concurrency, right-sizing, disks, build cache, test selection, logs and metrics
+- [docs/features/](docs/features/) — cf-ci's features by name: machines, fan-out, warm starts, caches, disks, test splitting, CLI and observability
 - [docs/design/](docs/design/) — original design notes
 - [bench/README.md](bench/README.md) — benchmark suite, latest results, method, and caveats
 
