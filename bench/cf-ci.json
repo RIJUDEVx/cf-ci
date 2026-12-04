@@ -1,62 +1,136 @@
 {
   "provider": "cf-ci",
-  "provider_name": "cf-ci (Cloudflare Containers)",
+  "provider_name": "cf-ci",
+  "featured": true,
   "label": "cf-ci-standard-4",
   "arch": "x64",
   "platform": "x64",
-  "price_per_minute": 0.0067,
-  "billing": "per second (active CPU)",
-  "pricing_caveat": null,
-  "cpu_models": ["AMD EPYC 9684X"],
+  "price_per_minute": 0.006684,
+  "billing": "per second",
+  "pricing_caveat": "Requires the $5/month Workers Paid plan, which includes 375 vCPU-minutes, 25 GiB-hours of memory and 200 GB-hours of disk a month; egress beyond the included 1 TB (NA/EU) or 500 GB (elsewhere) is billed separately. This is the full-CPU rate, so real cost is lower when the CPU is idle.",
+  "cpu_models": [
+    "AMD EPYC 9684X"
+  ],
   "vcpus": 4,
   "memory_gib": 12,
   "disk_gb": 20,
   "virtualization": "container",
-  "location": "Singapore",
-  "coordinates": [1.3521, 103.8198],
+  "location": "Singapore, SG",
+  "coordinates": [
+    1.3521,
+    103.8198
+  ],
   "network": "AS13335 Cloudflare, Inc.",
   "medians": {
-    "ci_job": null,
-    "ci_cost": null,
-    "zod_test": null,
-    "posthog_typecheck": null,
-    "posthog_lint": null,
-    "redis_build": 23.834,
-    "docker_cold": 6.887,
-    "docker_cached": 5.483,
-    "queue": 1.285,
-    "cache_restore": 5.5,
-    "cache_save": 10.3,
-    "download": 518.49,
-    "apt_install": 6.391,
-    "cpu_single": 4073.87,
-    "cpu_multi": 16029.76,
-    "memory": 25642.08,
-    "seq_read": 7911.01,
-    "seq_write": 785.18,
-    "rand_read": 111543.7,
-    "rand_write": 56841.61,
-    "fsync": 2254.57
+    "ci_job": 51.52131150900095,
+    "ci_cost": 0.0057928,
+    "zod_test": 41.28946658999848,
+    "posthog_typecheck": 34.85799496200343,
+    "posthog_lint": 8.173818562994711,
+    "redis_build": 51.52131150900095,
+    "docker_cold": 16.163,
+    "docker_cached": 7.686,
+    "queue": 1.28,
+    "cache_restore": 5.7,
+    "cache_save": 10.5,
+    "download": 494.7358,
+    "apt_install": 6.8786,
+    "cpu_single": 3909.18,
+    "cpu_multi": 15151.57,
+    "memory": 24805.52,
+    "seq_read": 8037.708,
+    "seq_write": 1104.0636,
+    "rand_read": 116797.4802,
+    "rand_write": 55980.468,
+    "fsync": 1883.8116
   },
   "ranges": {
-    "redis_build": [23.085, 23.983],
-    "docker_cold": [6.697, 6.897],
-    "docker_cached": [4.616, 5.617],
-    "queue": [1.196, 1.457],
-    "cache_restore": [5.5, 5.5],
-    "cache_save": [8.8, 11.8],
-    "download": [518.25, 518.95],
-    "apt_install": [6.33, 6.503],
-    "cpu_single": [3974.21, 4076.05],
-    "cpu_multi": [15487.55, 16066.07],
-    "memory": [25442.15, 25880.79],
-    "seq_read": [7194.78, 8741.54],
-    "seq_write": [555.34, 1172],
-    "rand_read": [109686.62, 113794.75],
-    "rand_write": [56519.63, 57526.43],
-    "fsync": [2181.08, 2318.27]
+    "ci_cost": [
+      0.005458599999999999,
+      0.006127
+    ],
+    "redis_build": [
+      48.534702216998994,
+      54.371073412999976
+    ],
+    "docker_cold": [
+      15.557,
+      16.19
+    ],
+    "docker_cached": [
+      7.21,
+      7.695
+    ],
+    "queue": [
+      1.176,
+      1.392
+    ],
+    "cache_restore": [
+      5.4,
+      6.1
+    ],
+    "cache_save": [
+      10.2,
+      11.1
+    ],
+    "download": [
+      490.6344,
+      498.8507
+    ],
+    "apt_install": [
+      6.5247,
+      7.0016
+    ],
+    "cpu_single": [
+      3904.89,
+      4002.74
+    ],
+    "cpu_multi": [
+      12958.28,
+      15555.59
+    ],
+    "memory": [
+      24714.98,
+      25441.95
+    ],
+    "seq_read": [
+      6902.3157,
+      11868.1104
+    ],
+    "seq_write": [
+      526.0988,
+      1494.1023
+    ],
+    "rand_read": [
+      116213.0525,
+      117820.3453
+    ],
+    "rand_write": [
+      54960.0693,
+      58847.7435
+    ],
+    "fsync": [
+      1847.7152,
+      2122.6877
+    ],
+    "ci_job": [
+      48.534702216998994,
+      54.371073412999976
+    ],
+    "posthog_lint": [
+      8.110003095996944,
+      8.418793903998449
+    ],
+    "posthog_typecheck": [
+      34.21219738000218,
+      37.46846829700371
+    ],
+    "zod_test": [
+      41.043763493998995,
+      50.71591070700015
+    ]
   },
   "sample_count": 3,
-  "measured_at": "2026-12-03",
+  "measured_at": "2026-12-04",
   "run_url": null
 }

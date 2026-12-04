@@ -451,6 +451,12 @@ yield* Job.make(
 - **Disks (`Disk.make`)**: keyless persistent folders (such as `/var/lib/docker` or a package store). Passing jobs on protected branches save new generations after the verdict when contents change, and the control plane bakes recent generations into start snapshots. Disk names must match `/^[a-z0-9][a-z0-9-]{0,62}$/`, and paths must be absolute, normalized, and non-overlapping within a job.
 - **Workspaces (`from: job.workspace`)**: starts a downstream job with the producer job's finished workspace (skipping checkout). Under 2 GiB the workspace folder travels as an archive and the next job starts on its normal snapshot; larger ones use a machine snapshot. Only the workspace folder carries over on the archive path.
 - **Per-job cache rules (`cache`)**: `"read-write"` (default), `"read"`, `"write"`, or `"none"`. This narrows what the trust policy grants and never widens it.
+
+### Sharing setup across branches and pull requests
+
+Caches are already shared. `scopeOf` puts every member branch and same-repository PR in the `members` scope, while a passing protected build writes `trusted`, which **all** jobs — forks included — may read. Member jobs now try `["trusted", "members"]` in that order, so a fresh install cache from main wins over a stale member-scope entry; `members` stays the only thing a member job can write. Disks are one generation chain per repository: PRs read the same generation as main, and only a passing protected job can publish a new one.
+
+To actually hit across branches, the install key must be **content-derived**, not branch-derived: use `Expr.filesHash("pnpm-lock.yaml", "package.json")` for the base and cache, and put branch-specific values in the *job's* `env` rather than in base steps (base identity folds `env`, network, services and image into the key). With that, a PR pays a snapshot restore (about 0.12–0.30 s, or nothing when base steps are skipped) instead of a cold install (about 101 s in our measurements). Forks are deliberately read-only and still need approval — do not weaken that barrier to speed up a fork PR.
 - **Waiting for a machine**: when no machine is free (the install's `maxMachines`, or Cloudflare has none of that size), the repository's `Hub` keeps one queue instead of every run retrying on its own. A manual run and a pull request labelled `urgent` go first; otherwise the longest wait goes first, a smaller machine breaks a tie, and a large job that has waited 30 seconds keeps the next slot ahead of smaller ones. The waiting job's reason reads `waiting for capacity: position 3 of 7`. A run cancelled while it waits leaves the queue.
 
 ## Services
@@ -610,7 +616,7 @@ yield* Job.make(
 | `Job.once` (deploys) | allowed | refused | refused |
 | Secrets (`Secret.*`) | `Job.once` + `environment` | refused | refused |
 | Network | as declared | narrowed to package registries (+ image pull `GET`/`HEAD` if `nestedContainers`) | narrowed to package registries (`Network.none` stays `none`) |
-| Cache read | `["trusted"]` (none for `Job.once`) | `["members", "trusted"]` | `["trusted"]` |
+| Cache read | `["trusted"]` (none for `Job.once`) | `["trusted", "members"]` (main's trusted hit wins; members is the fallback) | `["trusted"]` |
 | Cache write | `"trusted"` (none for `Job.once`) | `"members"` | none |
 | Services (`Service.oci`) | any valid registry | public `IMAGE_REGISTRIES` only | public `IMAGE_REGISTRIES` only |
 | Job image (`Image.oci`) | any valid registry | public `IMAGE_REGISTRIES` only | public `IMAGE_REGISTRIES` only |

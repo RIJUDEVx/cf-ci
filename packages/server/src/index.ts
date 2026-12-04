@@ -8,6 +8,7 @@ export { Run } from "./run.ts"
 export { Vault } from "./vault.ts"
 export { Egress } from "./worker.ts"
 export { Policy } from "./policy.ts"
+export { flush } from "./observability.ts"
 export type { Config, Env } from "./config.ts"
 
 /**

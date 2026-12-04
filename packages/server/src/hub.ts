@@ -34,7 +34,7 @@ const ATTEMPTS = 3
 /** Deliveries handled at once. A delivery's row stays `new` until its outcome
  *  is written exactly as before, so in-flight work is memory-only. */
 const PUMP_LIMIT = 4
-const BAKE_EVERY_MILLIS = 10 * 60_000
+const BAKE_EVERY_MILLIS = 3 * 60_000
 const BASE_IDLE_MILLIS = 25 * 24 * 3_600_000 // Cloudflare drops a snapshot 30 days after its last restore
 
 export interface BaseQuery { readonly name: string; readonly key: string; readonly read: ReadonlyArray<string>; readonly write: string | null; readonly size: Size }
@@ -1909,7 +1909,7 @@ export class Hub extends DurableObject<Env> {
     const id = (await sha256([name, key, q.size].join("\n"))).slice(0, 24)
     const row = this.sql.exec<BaseRow>("select * from base where id = ?", id).toArray()[0]
     const flying = this.sql.exec<BaseRow>("select * from base where name = ? and size = ? and state in ('building','priming') and created > ? limit 1", name, q.size, Date.now() - BUILD_MILLIS - 10 * 60_000).toArray()[0]
-    // Snapshots cannot be deleted, and a disk such as Docker's changes on every run: at most one new bake per 10 minutes.
+    // Snapshots cannot be deleted, and a disk such as Docker's changes on every run: at most one new bake per 3 minutes.
     const recent = this.sql.exec<BaseRow>("select * from base where name = ? and size = ? and state = 'ready' and created > ? limit 1", name, q.size, Date.now() - BAKE_EVERY_MILLIS).toArray()[0]
     const rested = row !== undefined && Date.now() - row.created > 3_600_000 // what made it fail may be over
     if (flying === undefined && recent === undefined && (row === undefined || row.tries < ATTEMPTS || rested)) {

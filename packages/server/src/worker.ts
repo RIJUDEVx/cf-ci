@@ -4,7 +4,9 @@ import { consoleHtml, consoleCsp } from "@cf-ci/console"
 import { WorkerEntrypoint } from "cloudflare:workers"
 import * as Effect from "effect/Effect"
 import * as Exit from "effect/Exit"
+import * as Metric from "effect/Metric"
 import * as Redacted from "effect/Redacted"
+import { httpErrors, httpLatency, httpRequests } from "./observability.ts"
 import { api } from "./api.ts"
 import { assets } from "./assets.ts"
 import { config, type Env } from "./config.ts"
@@ -234,31 +236,48 @@ const previewRoute = async (request: Request, env: Env): Promise<Response> => {
   return attempt(env, attemptId).preview(request)
 }
 
+const route = async (request: Request, env: Env, ctx: ExecutionContext): Promise<Response> => {
+  const url = new URL(request.url)
+  if (url.pathname === "/.well-known/openid-configuration" && request.method === "GET") {
+    return Response.json(openidConfiguration(env.PUBLIC_URL), { status: 200, headers: { "cache-control": "public, max-age=300" } })
+  }
+  if (url.pathname === "/.well-known/jwks.json" && request.method === "GET") {
+    const keys = await (env.HUB.getByName("@install", { locationHint: config().locationHint }) as unknown as OidcJwksHubStub).oidcJwks()
+    return Response.json(jwksDocument(keys), { status: 200, headers: { "cache-control": "public, max-age=300" } })
+  }
+  if (url.pathname === "/github" && request.method === "POST") return await webhook(request, env)
+  if (url.pathname.startsWith("/hooks/")) return await hookRoute(request, env)
+  const routed = await sandboxRoutes(request, env, ctx)
+  if (routed !== undefined) return routed
+  if (url.pathname.startsWith("/preview/")) return await previewRoute(request, env)
+  if (url.pathname.startsWith("/api/")) return await api(request, env)
+  if (url.pathname === "/" && request.method === "GET") {
+    return new Response(consoleHtml, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": consoleCsp, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-store" } })
+  }
+  return text(404, "not found")
+}
+
+const observed = (request: Request, env: Env, ctx: ExecutionContext, started: number) =>
+  Effect.tryPromise(() => route(request, env, ctx)).pipe(
+    Effect.withSpan("http.request", {
+      kind: "server",
+      attributes: { "http.method": request.method, "http.route": new URL(request.url).pathname },
+    }),
+    Effect.annotateLogs({ service: "cf-ci", "http.method": request.method }),
+    Effect.ensuring(Metric.update(httpRequests, 1)),
+    Effect.tapError(() => Metric.update(httpErrors, 1)),
+    Effect.tap(() => Metric.update(httpLatency, Date.now() - started)),
+    Effect.exit,
+  )
+
 export const handler = {
   async fetch(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
-    try {
-      const url = new URL(request.url)
-      if (url.pathname === "/.well-known/openid-configuration" && request.method === "GET") {
-        return Response.json(openidConfiguration(env.PUBLIC_URL), { status: 200, headers: { "cache-control": "public, max-age=300" } })
-      }
-      if (url.pathname === "/.well-known/jwks.json" && request.method === "GET") {
-        const keys = await (env.HUB.getByName("@install", { locationHint: config().locationHint }) as unknown as OidcJwksHubStub).oidcJwks()
-        return Response.json(jwksDocument(keys), { status: 200, headers: { "cache-control": "public, max-age=300" } })
-      }
-      if (url.pathname === "/github" && request.method === "POST") return await webhook(request, env)
-      if (url.pathname.startsWith("/hooks/")) return await hookRoute(request, env)
-      const routed = await sandboxRoutes(request, env, ctx)
-      if (routed !== undefined) return routed
-      if (url.pathname.startsWith("/preview/")) return await previewRoute(request, env)
-      if (url.pathname.startsWith("/api/")) return await api(request, env)
-      if (url.pathname === "/" && request.method === "GET") {
-        return new Response(consoleHtml, { headers: { "content-type": "text/html; charset=utf-8", "content-security-policy": consoleCsp, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer", "cache-control": "no-store" } })
-      }
-      return text(404, "not found")
-    } catch (e) {
-      console.error(message(e))
+    const exit = await Effect.runPromise(observed(request, env, ctx, Date.now()))
+    if (Exit.isFailure(exit)) {
+      console.error(message(exit.cause))
       return text(500, "internal error")
     }
+    return exit.value
   },
 }
 

@@ -83,7 +83,9 @@ const grant = (r: AdmissionRequest): Effect.Effect<Grant, Denied> => {
   const own = scopeOf(r.code.ref)
   // A job narrows what trust allows, never widens it. Plans saved before the field existed decode it as read-write.
   const cache = r.job.cache ?? "read-write"
-  const read: Array<string> = once ? [] : trusted || fork ? ["trusted"] : [own, "trusted"]
+  // Protected code always reads only "trusted". Member jobs read trusted first so an exact hit
+  // from main wins over a stale member-scope entry; "members" stays the fallback and only write target.
+  const read: Array<string> = once ? [] : trusted || fork ? ["trusted"] : ["trusted", own]
   const written: Option.Option<string> = once || fork ? Option.none() : Option.some(trusted ? "trusted" : own)
   return Effect.succeed({
     environments: environment === undefined ? [] : [environment], secrets: r.job.secrets, secretFallback: "reject",

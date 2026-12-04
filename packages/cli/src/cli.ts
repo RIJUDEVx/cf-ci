@@ -145,7 +145,7 @@ const root = (env: Env) => {
         yield* Console.log(renderRun(detail))
         if (!wait) return
         const code = runExit(detail.run.status)
-        if (code !== EXIT_PASS && code !== undefined) yield* exitWith(code)
+        if (code !== EXIT_PASS && code !== undefined) return yield* exitWith(code)
       }),
     ),
   ).pipe(Command.withDescription("Show a run. With --wait, exit 0 on success, 1 on failure, 2 when there is no verdict."))
@@ -202,7 +202,7 @@ const root = (env: Env) => {
           const detail = yield* untilRunFinal(api, yield* untilDispatched(api, reply.id))
           yield* Console.log(renderRun(detail))
           const code = runExit(detail.run.status)
-          if (code !== EXIT_PASS && code !== undefined) yield* exitWith(code)
+          if (code !== EXIT_PASS && code !== undefined) return yield* exitWith(code)
         }),
       ),
   ).pipe(Command.withDescription("Start a pipeline by hand. Repeat --input KEY=VALUE for its inputs. With --watch, wait for the run and exit with its verdict."))
@@ -249,7 +249,7 @@ const root = (env: Env) => {
           }
           if (!follow) return
           const code = Option.isSome(job) ? yield* untilJobFinal(api, id, job.value, key) : runExit((yield* untilRunFinal(api, id)).run.status)
-          if (code !== EXIT_PASS && code !== undefined) yield* exitWith(code)
+          if (code !== EXIT_PASS && code !== undefined) return yield* exitWith(code)
         }),
       ),
   ).pipe(Command.withDescription("Print a job's log. With --follow, wait for the job and exit with its verdict."))
@@ -481,6 +481,35 @@ const root = (env: Env) => {
     ),
   ).pipe(Command.withDescription("Wait percentiles, machine size advice, and cost breakdown."))
 
+  // A PR body generator, not a GitHub writer: the GitHub client has no file-write method yet.
+  const resize = Command.make("resize", { repository: repositoryFlag }, ({ repository }) =>
+    plainScope(
+      Effect.gen(function* () {
+        const api = yield* clientFor(env)
+        const report = yield* api.stats(Option.isSome(repository) ? repository.value : undefined)
+        const changes = Object.entries(report.advice).filter(([, advice]) => advice.current !== advice.recommended)
+        if (changes.length === 0) {
+          yield* Console.log("No resize advice: every job is on a sensible machine size.")
+          return
+        }
+        const repo = Option.isSome(repository) ? repository.value : "all repositories"
+        yield* Console.log(`## Right-size ${repo}`)
+        yield* Console.log("")
+        yield* Console.log("| Job | Now | Suggested | Why | p95 CPU | p95 memory |")
+        yield* Console.log("| --- | --- | --- | --- | --- | --- |")
+        for (const [job, advice] of changes) {
+          yield* Console.log(`| ${job} | ${advice.current} | ${advice.recommended} | ${plainText(advice.reason)} | ${advice.p95CpuPct.toFixed(0)}% | ${advice.p95MemPct.toFixed(0)}% |`)
+        }
+        yield* Console.log("")
+        yield* Console.log("Apply by editing each job's `machine: { cpu, memoryMiB, diskMiB }`, then open a PR.")
+        yield* Console.log("Sizes: standard-1 = 0.5 vCPU / 4 GiB / 8 GB; standard-2 = 1 / 6 / 12;")
+        yield* Console.log("standard-3 = 2 / 8 / 16; standard-4 = 4 / 12 / 20.")
+        yield* Console.log("")
+        yield* Console.log(`Sampled cost across these jobs: $${report.cost.totalUsd.toFixed(4)}.`)
+      }),
+    ),
+  ).pipe(Command.withDescription("Print a PR-ready table of machine-size changes from the last 30 days of job metrics."))
+
   const audit = Command.make(
     "audit",
     {
@@ -555,7 +584,7 @@ const root = (env: Env) => {
   ).pipe(Command.withDescription("Not built yet: always exits 2."))
   const secretsWithSubs = secrets.pipe(Command.withSubcommands([secretsSet, secretsList, secretsRm, secretsAudit, secretsDiff]))
 
-  return Command.make("cf-ci").pipe(Command.withSubcommands([run, show, runs, logs, cancel, rerun, approve, resolve, dispatch, caches, schedules, stats, audit, release, shell, secretsWithSubs, check]))
+  return Command.make("cf-ci").pipe(Command.withSubcommands([run, show, runs, logs, cancel, rerun, approve, resolve, dispatch, caches, schedules, stats, resize, audit, release, shell, secretsWithSubs, check]))
 }
 
 /**

@@ -377,3 +377,22 @@ footer a { color: var(--on-accent); }
   .compare-picks select { width: 100%; }
   .compare-picks .versus { display: none; }
 }
+
+/* The featured runner (cf-ci): first in every list, tinted in its own colour, with an "ours" badge. */
+:root { --featured: #f38020; --featured-tint: color-mix(in srgb, var(--featured) 13%, var(--bg)); }
+.ours {
+  display: inline-block; margin-left: 6px; padding: 0 5px; border-radius: 3px; vertical-align: 1px;
+  background: var(--featured); color: #fff; font: 600 10px/16px var(--body); letter-spacing: 0.04em; text-transform: uppercase;
+}
+#benchmarks th.provider.featured { border-bottom-width: 5px; background: var(--featured-tint); }
+#benchmarks th.provider.featured span { font-weight: 700; color: var(--featured); }
+#benchmarks td.featured:not(.best) { background: var(--featured-tint); }
+#benchmarks td.featured { box-shadow: inset 2px 0 0 var(--featured), inset -2px 0 0 var(--featured); font-weight: 600; }
+#runners tr.featured td, #runners tr.featured td:first-child { background: var(--featured-tint); }
+#runners tr.featured td:first-child { box-shadow: inset 3px 0 0 var(--featured); }
+.row.featured { background: var(--featured-tint); box-shadow: inset 3px 0 0 var(--featured); }
+.row.featured .name, .row.featured .val { font-weight: 700; }
+.row.featured .name { padding-left: 6px; }
+.scatter .pt.featured .dot { stroke: var(--featured); stroke-width: 3; r: 8; }
+.scatter .pt.featured .name { font-weight: 700; fill: var(--featured); }
+.nowrap.featured { font-weight: 700; }

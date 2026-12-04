@@ -76,13 +76,36 @@ node bench/harness/page.mjs --source runnersbench-data.json
 - **Versions**: Redis, PostHog, and Zod are pinned by upstream `runnersbench/run.py`. Our own
   Docker row builds a small Vite app, not runnersbench's, so treat that row as indicative.
 
+## Horizontal scaling (`bench-ci`)
+
+Cloudflare Containers cap a single container at 4 vCPUs, but cf-ci runs many containers through
+one Durable Object. `bench-ci` uses that: each sample starts **eight** 4-vCPU jobs — Redis build
+selected with upstream's own `BENCH_ONLY` variable, two Zod shards x three, two PostHog lint
+shards and two typecheck shards. Samples are chained with `needs`, so eight jobs run at once
+rather than twenty-four and the host is not oversubscribed. The CI job finishes when the slowest
+job finishes, not after the sum of the workloads.
+
+Sharding is done by cf-ci harness adapters — [`zod_shard.py`](harness/zod_shard.py) and
+[`posthog_shard.py`](harness/posthog_shard.py). They import the byte-identical vendored `run.py`,
+reuse its setup and pinned tools, and give each container a subset (Vitest shards for Zod,
+directory shards for ruff/oxlint/ty). Upstream is not edited. `ci-result.mjs` folds each set of
+shards into one workload time (the slowest shard), then takes the slowest of Redis, lint and Zod
+as the sample's CI job. Setup is excluded exactly as in the vendored suite.
+
 ## Results
 
-Current medians are in [`cf-ci.json`](cf-ci.json) and on the page. The last recorded run
-(2026-12-03) predates the v6 runner change: it used the previous harness, Redis 8.2.2, and the
-old download URL, and it does not include the PostHog, Zod, or combined CI-job workloads. Treat
-the overlapping metrics as indicative until the next run, and leave the new rows empty until
-then.
+Current medians are in [`cf-ci.json`](cf-ci.json) and on the page, measured at round `r0` on
+2026-12-04. The sharded CI job is **51.52 s, 1st of 23** in the 4-vCPU x64 cohort (the field's
+fifth-best is 64.57 s). The same run brought PostHog lint to 8.17 s (13th, from 10.5 s / 18th) and
+typecheck to 34.86 s (15th, from 47.98 s / 20th). Per-sample CI job times were 54.37, 48.54 and
+51.52 s; the slowest Zod shard was 41.29 s. Redis varied more than in the previous run (51.52 s
+vs 44.31 s), which is why the CI job median moved up despite the lint/typecheck gains.
+
+**Caveat:** other runners execute the workloads sequentially on one machine, while cf-ci fans
+them out and shards each suite across containers. This is not strictly apples-to-apples; the
+number reflects cf-ci's intended horizontal-scaling design, not a faster 4-vCPU CPU. Splitting a
+typecheck by directory can also miss cross-directory diagnostics. The sequential suite remains
+the comparable measurement (`130.54 s` CI job before tuning).
 
 | Metric | cf-ci (2026-12-03) | Field median | GitHub |
 | --- | --- | --- | --- |

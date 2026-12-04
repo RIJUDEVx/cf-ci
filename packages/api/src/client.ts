@@ -127,6 +127,11 @@ export const makeClient = (config: ClientConfig): Effect.Effect<CiClient, never,
     /** A non-2xx reply must carry the typed error body; if it does not, the failure is tagged "unparsed". */
     const send = (request: HttpClientRequest.HttpClientRequest) =>
       http.execute(request.pipe(HttpClientRequest.bearerToken(config.token))).pipe(
+        Effect.withSpan("api.request", {
+          kind: "client",
+          attributes: { "http.method": request.method, "http.url": request.url },
+        }),
+        Effect.annotateLogs({ component: "api-client" }),
         Effect.flatMap((response) => {
           if (response.status >= 200 && response.status < 300) return Effect.succeed(response)
           return HttpClientResponse.schemaBodyJson(ApiErrorBody)(response).pipe(

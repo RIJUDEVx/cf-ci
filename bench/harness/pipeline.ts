@@ -12,10 +12,10 @@
  * Bump `ROUND` (lowercase `[a-z0-9-]` so disk names stay valid) before each fresh round so
  * cache keys and disk names start empty.
  */
-import { Cache, Disk, Expr, Job, Network, Pipeline, Step, Trigger } from "@cf-ci/pipeline"
+import { Cache, Disk, Expr, Job, type JobRef, Network, Pipeline, Step, Trigger } from "@cf-ci/pipeline"
 import { Effect } from "effect"
 
-const ROUND = "r2"
+const ROUND = "r0"
 const SAMPLES = [1, 2, 3] as const
 const MACHINE = { cpu: 4, memoryMiB: 12288, diskMiB: 20000 } as const
 const SPEC = JSON.stringify({
@@ -64,10 +64,76 @@ export const bench = Pipeline.make(
       Job.make(
         `run-${sample}`,
         { machine: MACHINE, network: Network.open, timeout: "60 minutes" },
-        Step.sh`RUNNER_SPEC='${SPEC}' bash bench/harness/run.sh --output /tmp/bench.json
+        Step.sh`RUNNER_SPEC="${SPEC}" bash bench/harness/run.sh --output /tmp/bench.json
 node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/bench.json", "utf8")); console.log("BENCH_RESULT " + JSON.stringify({ spec: r.spec, system: r.system, benchmarks: r.benchmarks }))'`,
       ),
     )
+  }),
+)
+
+// Same suite on the job disk with fsync kept: a job's default /tmp is in memory and skips fsync.
+export const benchDisk = Pipeline.make(
+  "bench-disk",
+  { on: [Trigger.manual()] },
+  Effect.fn(function* () {
+    yield* Effect.forEach(SAMPLES, (sample) =>
+      Job.make(
+        `run-${sample}`,
+        { machine: MACHINE, network: Network.open, durableWrites: true, timeout: "60 minutes" },
+        Step.sh`RUNNER_SPEC="${SPEC}" bash bench/harness/run.sh --output /workspace/bench.json --workdir /workspace/rb
+node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/workspace/bench.json", "utf8")); console.log("BENCH_RESULT " + JSON.stringify({ spec: r.spec, system: r.system, benchmarks: r.benchmarks }))'`,
+      ),
+    )
+  }),
+)
+
+// cf-ci horizontally scales a CI job: the three runnersbench workloads that make up a CI job run
+// in parallel on separate 4-vCPU machines. Redis and lint use upstream's own BENCH_ONLY selector;
+// Zod, PostHog lint and PostHog typecheck are sharded by harness adapters that import the untouched
+// vendored run.py and give each container a subset of paths. The job finishes when the slowest
+// workload (or shard) finishes, not after their sum. Samples are chained with `needs`: eight
+// concurrent 4-vCPU jobs, not twenty-four, so the host is not oversubscribed.
+const CI_JOBS = [
+  { id: "redis", tool: "run", workload: "compile_redis", mode: "", shard: "" },
+  { id: "lint-1", tool: "posthog", workload: "", mode: "lint", shard: "1/2" },
+  { id: "lint-2", tool: "posthog", workload: "", mode: "lint", shard: "2/2" },
+  { id: "type-1", tool: "posthog", workload: "", mode: "typecheck", shard: "1/2" },
+  { id: "type-2", tool: "posthog", workload: "", mode: "typecheck", shard: "2/2" },
+  { id: "zod-1", tool: "zod", workload: "", mode: "", shard: "1/3" },
+  { id: "zod-2", tool: "zod", workload: "", mode: "", shard: "2/3" },
+  { id: "zod-3", tool: "zod", workload: "", mode: "", shard: "3/3" },
+] as const
+
+export const benchCi = Pipeline.make(
+  "bench-ci",
+  { on: [Trigger.manual()] },
+  Effect.fn(function* () {
+    let previous: ReadonlyArray<JobRef<void>> = []
+    for (const sample of SAMPLES) {
+      const current: Array<JobRef<void>> = []
+      for (const job of CI_JOBS) {
+        current.push(
+          yield* Job.make(
+            `ci-${job.id}-${sample}`,
+            {
+              machine: MACHINE,
+              network: Network.open,
+              ...(previous.length > 0 ? { needs: previous } : {}),
+              timeout: "60 minutes",
+            },
+            job.tool === "run"
+              ? Step.sh`BENCH_ONLY="${job.workload}" RUNNER_SPEC="${SPEC}" bash bench/harness/run.sh --output /tmp/ci.json
+node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/ci.json", "utf8")); console.log("BENCH_CI " + JSON.stringify({ benchmarks: r.benchmarks }))'`
+              : job.tool === "zod"
+                ? Step.sh`RUNNER_SPEC="${SPEC}" python3 bench/harness/zod_shard.py --shard "${job.shard}" --output /tmp/zod.json
+node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/zod.json", "utf8")); console.log("BENCH_ZOD " + JSON.stringify({ shard: r.shard, seconds: r.seconds, tests: r.tests }))'`
+                : Step.sh`RUNNER_SPEC="${SPEC}" python3 bench/harness/posthog_shard.py --mode "${job.mode}" --shard "${job.shard}" --output /tmp/ph.json
+node -e 'const fs = require("node:fs"); const r = JSON.parse(fs.readFileSync("/tmp/ph.json", "utf8")); console.log("BENCH_PH " + JSON.stringify({ mode: r.mode, seconds: r.seconds }))'`,
+          ),
+        )
+      }
+      previous = current
+    }
   }),
 )
 
@@ -161,6 +227,8 @@ export const benchDockerCached = Pipeline.make(
 
 export const benchPipelines = [
   bench,
+  benchCi,
+  benchDisk,
   benchCacheSave,
   benchCacheRestore,
   benchDockerCold,

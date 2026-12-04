@@ -13,7 +13,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os"
 import { dirname, join, resolve } from "node:path"
 import { fileURLToPath } from "node:url"
-import { mergeCfci } from "./page.mjs"
+import { deriveCostFields, mergeCfci } from "./page.mjs"
 
 const HERE = dirname(fileURLToPath(import.meta.url))
 
@@ -199,11 +199,15 @@ export function updateLocalData({ cfciPath, dataPath }, report) {
   for (const [key, s] of Object.entries(report.summary ?? {})) {
     if (s && typeof s.min === "number" && typeof s.max === "number") ranges[key] = [s.min, s.max]
   }
+  const medians = { ...(cfci.medians ?? {}), ...report.medians }
+  const derived = deriveCostFields({ ...cfci, medians })
+  Object.assign(medians, derived.medians)
+  Object.assign(ranges, derived.ranges)
   const next = {
     ...cfci,
     measured_at: report.date ?? report.generatedAt,
     sample_count: report.samplesCount ?? cfci.sample_count,
-    medians: { ...(cfci.medians ?? {}), ...report.medians },
+    medians,
     ranges,
   }
   writeFileSync(cfciPath, `${JSON.stringify(next, null, 2)}\n`)

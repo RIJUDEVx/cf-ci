@@ -42,11 +42,12 @@ export const release = Pipeline.make("release", {
   }))
 }))
 // Misuse that must not compile:
-Job.compute("bad-disk", { success: Schema.String,
+void Job.compute("bad-disk", { success: Schema.String,
   // @ts-expect-error a compute body cannot use the file system
+  // @effect-diagnostics-next-line missingEffectContext:off -- intentional compile-time misuse
   execute: Effect.fn(function* () { const fs = yield* FileSystem.FileSystem; return yield* Effect.orDie(fs.readFileString("x")) }) })
 // @ts-expect-error run-once jobs cannot retry
-Job.once("bad-retry", { lock: "x", retry: { times: 1 } }, Step.sh`true`)
+void Job.once("bad-retry", { lock: "x", retry: { times: 1 } }, Step.sh`true`)
 import { expect, it } from "vitest"
 // @ts-expect-error an Expr is not a boolean
 const badWhen = Job.make("bad-when", { when: false && verdictLike() === true }, Step.sh`true`)

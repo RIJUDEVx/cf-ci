@@ -148,9 +148,9 @@ describe("per-job cache rules", () => {
   it("shares members across member branches and same-repo PRs, while keeping forks isolated", async () => {
     const cases = [
       { p: "protected", c: "protected", ref: "refs/heads/main", read: ["trusted"], write: Option.some("trusted") },
-      { p: "member", c: "member", ref: "refs/heads/feature", read: ["members", "trusted"], write: Option.some("members") },
-      { p: "member", c: "member", ref: "refs/pull/7/head", read: ["members", "trusted"], write: Option.some("members") },
-      { p: "protected", c: "member", ref: "refs/heads/gh-readonly-queue/main/pr-7-abc", read: ["members", "trusted"], write: Option.some("members") },
+      { p: "member", c: "member", ref: "refs/heads/feature", read: ["trusted", "members"], write: Option.some("members") },
+      { p: "member", c: "member", ref: "refs/pull/7/head", read: ["trusted", "members"], write: Option.some("members") },
+      { p: "protected", c: "member", ref: "refs/heads/gh-readonly-queue/main/pr-7-abc", read: ["trusted", "members"], write: Option.some("members") },
       { p: "fork", c: "fork", ref: "refs/pull/7/head", read: ["trusted"], write: Option.none() },
       { p: "member", c: "fork", ref: "refs/pull/8/head", read: ["trusted"], write: Option.none() },
     ] as const

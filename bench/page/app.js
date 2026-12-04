@@ -119,6 +119,20 @@ function swatch(runner) {
   return el("span", { className: "swatch", style: `background:${color(runner.provider)}` });
 }
 
+// A runner the page is about: listed first and highlighted everywhere it appears.
+function featured(runner) {
+  return runner.featured === true;
+}
+
+function badge(runner) {
+  return featured(runner) ? el("span", { className: "ours", textContent: "ours" }) : null;
+}
+
+function mark(node, runner) {
+  if (featured(runner)) node.classList.add("featured");
+  return node;
+}
+
 function hint(metric) {
   const text = metric.higher_is_better ? "higher is better" : "lower is better";
   const node = el("span", { className: "hint", title: text, textContent: metric.higher_is_better ? "↑" : "↓" });
@@ -167,7 +181,7 @@ function renderStats(data) {
       el("div", { className: "label", textContent: label }),
       el("div", { className: "value" }, fmt(winner.medians[key], metric), ...winners.map((r) => caveat(r, metric)),
         el("span", { className: "unit", textContent: metric.label.startsWith("$") ? "" : unit(metric) })),
-      el("div", { className: "who" }, ...winners.flatMap((r, i) => [i ? ", " : "", swatch(r), r.provider_name])),
+      el("div", { className: "who" }, ...winners.flatMap((r, i) => [i ? ", " : "", swatch(r), r.provider_name, badge(r)])),
       feesLine(data.runners, metric)));
   }
 }
@@ -226,7 +240,7 @@ function renderTables(data) {
     [
       el("th", { className: "corner" }, el("button", { className: "sort", type: "button", title: "Restore the default order", textContent: "Metric" })),
       ...runners.map((r, i) => {
-        const th = el("th", { className: "provider", title: r.label, style: `--provider:${color(r.provider)}` }, el("span", { textContent: r.provider_name }));
+        const th = mark(el("th", { className: "provider", title: r.label, style: `--provider:${color(r.provider)}` }, el("span", { textContent: r.provider_name })), r);
         th.dataset.col = r.label;
         th.dataset.index = i;
         return th;
@@ -264,7 +278,7 @@ function renderTables(data) {
           cell.dataset.row = m.key;
           cell.dataset.col = r.label;
           cell.dataset.value = value ?? "";
-          return cell;
+          return mark(cell, r);
         }),
       ];
     }),
@@ -277,7 +291,7 @@ function renderTables(data) {
     runnersTable,
     headers,
     runners.map((r) => [
-      stacked([swatch(r), r.provider_name], r.label, "provider"),
+      stacked([swatch(r), r.provider_name, badge(r) ?? ""], r.label, "provider"),
       truncate([...new Set(r.cpu_models.map(cpuName))].join(", "), 26),
       textCell([r.vcpus, r.memory_gib && `${r.memory_gib} GiB`, r.disk_gb && `${r.disk_gb} GB`].filter(Boolean).join(" · ") || null),
       stacked([r.price_per_minute === null ? "–" : `$${r.price_per_minute}/min`, caveat(r) ?? ""], r.billing),
@@ -286,6 +300,7 @@ function renderTables(data) {
     ]),
   );
   // Labels and a single content box per cell, for the card layout on narrow screens.
+  [...runnersTable.tBodies[0].rows].forEach((tr, i) => mark(tr, runners[i]));
   for (const tr of runnersTable.tBodies[0].rows) {
     [...tr.cells].forEach((td, i) => {
       td.dataset.label = headers[i];
@@ -468,15 +483,15 @@ function renderCustom(data) {
     const breakdown = parts.map(([m, ratio]) => `${m.label}: ${fmt(r.medians[m.key], m)}, ${Math.round(Math.min(ratio, 1) * 100)}% of the best`);
     const marks = chosen.map((m) => caveat(r, m)).filter(Boolean);
     const rowClass = marks.length ? "row caveated" : entry === winner ? "row best" : "row";
-    return el("div", { className: rowClass, title: [r.label, ...breakdown].join("\n") },
-      el("span", { className: "name" }, swatch(r), r.provider_name),
+    return mark(el("div", { className: rowClass, title: [r.label, ...breakdown].join("\n") },
+      el("span", { className: "name" }, swatch(r), r.provider_name, badge(r)),
       el("div", { className: "track" }, fill),
       el("span", { className: "val" }, String(Math.round(score * 100)), ...marks),
       ...chosen.map((m) => {
         const value = r.medians[m.key];
         const className = !eligible(r, m) ? "raw caveated" : value === best(data.runners, m) ? "raw top" : "raw";
         return el("span", { className }, fmt(value, m), caveat(r, m) ?? "");
-      }));
+      })), r);
   }));
   if (unranked.length) {
     node.append(el("p", { className: "caption unranked", textContent: `Not ranked, missing a picked metric: ${unranked.map((r) => r.provider_name).join(", ")}` }));
@@ -513,12 +528,12 @@ function renderBoards(data) {
         const pct = spread(r, metric);
         const rowClass = r === lowestWithFees(data.runners, metric) ? "row lowest-fees"
           : !eligible(r, metric) ? "row caveated" : value === top ? "row best" : "row";
-        return el("div", { className: rowClass, title: `${r.label} · ${rangeText(r, metric)}` },
-          el("span", { className: "name" }, swatch(r), r.provider_name),
+        return mark(el("div", { className: rowClass, title: `${r.label} · ${rangeText(r, metric)}` },
+          el("span", { className: "name" }, swatch(r), r.provider_name, badge(r)),
           track,
           el("span", { className: "val" }, fmt(value, metric), caveat(r, metric), rowClass === "row lowest-fees"
             ? el("span", { className: "spread", textContent: "+ fees" })
-            : pct === null ? null : el("span", { className: "spread", textContent: `±${pct}%` })));
+            : pct === null ? null : el("span", { className: "spread", textContent: `±${pct}%` }))), r);
       })));
   }
 }
@@ -627,7 +642,7 @@ function drawScatter() {
       }
     }
     const tip = `${r.provider_name} · ${r.label}\n${fmt(r.medians.ci_job, { label: "" })} s · ${compact(r.medians.ci_cost, cost)} per job${eligible(r, cost) ? "" : " + fees"}`;
-    groups.set(r, svg("g", { class: onFront ? "pt front" : "pt" },
+    groups.set(r, svg("g", { class: `${onFront ? "pt front" : "pt"}${featured(r) ? " featured" : ""}` },
       svg("title", {}, tip),
       leader,
       svg("circle", { class: eligible(r, cost) ? "dot" : "dot hollow", cx: x, cy: y, r: 6, style: `--provider:${color(r.provider)}` }),
@@ -640,7 +655,11 @@ function drawScatter() {
   if (front.length) notes.push(`The dashed line joins the runners that nothing beats on both speed and cost: ${front.map((r) => r.provider_name).join(", ")}.`);
   if (points.some((r) => !eligible(r, cost))) notes.push("Hollow dots leave out plan or other fees.");
   if (chart.querySelector(".spare")) notes.push("Where dots crowd together, hover or tap one to see its name.");
-  if (unpriced.length) notes.push(`Not shown, no price: ${unpriced.map((r) => r.provider_name).join(", ")}.`);
+  const names = (list) => list.map((r) => r.provider_name).join(", ");
+  const noPrice = unpriced.filter((r) => !r.medians.ci_cost);
+  const noJob = unpriced.filter((r) => r.medians.ci_cost && !r.medians.ci_job);
+  if (noPrice.length) notes.push(`Not shown, no price: ${names(noPrice)}.`);
+  if (noJob.length) notes.push(`Not shown, CI job not measured yet: ${names(noJob)}.`);
   node.append(el("p", { className: "caption scatter-notes", textContent: notes.join(" ") }));
 }
 
@@ -662,7 +681,9 @@ function saveCompare() {
 // GitHub against the fastest CI job, or the two fastest when there's no GitHub runner.
 function defaultCompare(runners, metrics) {
   const order = ranked(runners, metrics.find((m) => m.key === "ci_job"));
-  const first = runners.find((r) => r.provider === "github") ?? order[1];
+  const first = runners.find(featured) ?? runners.find((r) => r.provider === "github") ?? order[1];
+  const second = first && featured(first) ? runners.find((r) => r.provider === "github") : undefined;
+  if (second) return [first.label, second.label];
   return [first, order.find((r) => r !== first)].filter(Boolean).map((r) => r.label);
 }
 
@@ -680,7 +701,7 @@ function renderCompare(data) {
   const picked = chosen.map((label) => byLabel.get(label));
   const [base, ...others] = picked;
 
-  const sorted = [...runners].sort((a, b) => a.provider_name.localeCompare(b.provider_name) || a.label.localeCompare(b.label));
+  const sorted = [...runners].sort((a, b) => featured(b) - featured(a) || a.provider_name.localeCompare(b.provider_name) || a.label.localeCompare(b.label));
   const selects = [0, 1, 2].map((i) => {
     const select = el("select", {},
       ...(i === 2 ? [el("option", { value: "", textContent: "Add a third runner" })] : []),
@@ -797,7 +818,7 @@ function renderMap(data, everyRunner) {
     for (const city of marker.cities) {
       const item = el("li", {},
         el("span", { className: "where", textContent: city.name }),
-        el("span", { className: "who" }, ...city.runners.map((r) => el("span", { className: "nowrap" }, swatch(r), r.provider_name))));
+        el("span", { className: "who" }, ...city.runners.map((r) => mark(el("span", { className: "nowrap" }, swatch(r), r.provider_name, badge(r)), r))));
       item.dataset.marker = i;
       list.append(item);
     }
@@ -821,7 +842,8 @@ function renderErrors(data) {
 }
 
 function render(data, platform, afterRender) {
-  const runners = data.runners.filter((r) => r.platform === platform);
+  // Featured runners first; the sort is stable, so the rest keep the data's order.
+  const runners = data.runners.filter((r) => r.platform === platform).sort((a, b) => featured(b) - featured(a));
   const labels = new Set(runners.map((r) => r.label));
   const view = { ...data, runners, errors: data.errors.filter((e) => labels.has(e.label)) };
   for (const id of ["stats", "benchmarks", "runners", "map", "custom", "boards", "compare", "errors"]) {

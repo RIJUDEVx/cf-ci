@@ -8,13 +8,14 @@
     "node": ">=24"
   },
   "scripts": {
-    "check-types": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p packages/server/tsconfig.json && tsc --noEmit -p deploy/tsconfig.json",
+    "check-types": "effect-tsgo tsc --noEmit -p tsconfig.json && effect-tsgo tsc --noEmit -p packages/server/tsconfig.json && effect-tsgo tsc --noEmit -p deploy/tsconfig.json",
     "test": "vitest run",
     "check": "pnpm check-types && pnpm test",
     "build": "pnpm --filter @cf-ci/server build:assets"
   },
   "devDependencies": {
     "@types/node": "catalog:",
+    "@effect/tsgo": "catalog:",
     "effect": "catalog:",
     "typescript": "catalog:",
     "vitest": "catalog:",
