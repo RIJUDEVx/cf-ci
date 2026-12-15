@@ -11,7 +11,14 @@ import { gatewayTrust } from "./trust.ts"
  * Packages every bundle takes from the runner's home, never from the repository: one copy of each, bundled once,
  * so the pipeline and the host share an instance.
  */
-const SHARED = /^(effect|@effect\/platform-node|@cf-ci\/(pipeline|plan))(\/|$)/
+const SHARED = /^(effect|@effect\/platform-node|@cf-ci\/(pipeline|plan)|cf-ci\/(pipeline|plan))(\/|$)/
+
+/** The specifiers pipelines write (`cf-ci/pipeline`, from the single published `cf-ci` package) resolve to the home's copies. */
+const PIPELINE_SPECIFIER = (path: string): string => path === "cf-ci/pipeline" || path.startsWith("cf-ci/pipeline/")
+  ? `@cf-ci/pipeline${path.slice("cf-ci/pipeline".length)}`
+  : path === "cf-ci/plan" || path.startsWith("cf-ci/plan/")
+    ? `@cf-ci/plan${path.slice("cf-ci/plan".length)}`
+    : path
 
 /** Marks a resolution this plugin started itself, so the plugin does not answer its own request. */
 const RESOLVING = { cfCiResolving: true }
@@ -115,7 +122,7 @@ function sharedPackages(home: string): esbuild.Plugin {
     setup(build) {
       build.onResolve({ filter: SHARED }, async (args) => {
         if (args.pluginData === RESOLVING) return undefined
-        const resolved = await build.resolve(args.path, { kind: args.kind, resolveDir: home, pluginData: RESOLVING })
+        const resolved = await build.resolve(PIPELINE_SPECIFIER(args.path), { kind: args.kind, resolveDir: home, pluginData: RESOLVING })
         if (resolved.errors.length > 0) return { errors: resolved.errors }
         return { path: resolved.path, external: resolved.external, namespace: resolved.namespace }
       })

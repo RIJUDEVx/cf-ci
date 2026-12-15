@@ -8,7 +8,7 @@ Put your entry point at `ci/index.ts` and export `Repository.make({ pipelines, r
 
 ```ts
 // ci/index.ts
-import { Repository } from "@cf-ci/pipeline"
+import { Repository } from "cf-ci/pipeline"
 import { check } from "./check.ts"
 import { deploy } from "./deploy.ts"
 
@@ -25,7 +25,7 @@ Evaluation runs once per commit inside a sandboxed child process with no network
 ```ts
 // Reading a declared file at plan time inside a pipeline body
 import * as Effect from "effect/Effect"
-import { Job, Pipeline, PlanFiles, Step, Trigger } from "@cf-ci/pipeline"
+import { Job, Pipeline, PlanFiles, Step, Trigger } from "cf-ci/pipeline"
 
 export const manifestCheck = Pipeline.make(
   "manifest-check",
@@ -43,12 +43,12 @@ Evaluation produces two immutable artifacts stored by digest: the JSON **plan** 
 
 ## Pipelines and triggers
 
-Define a pipeline with `Pipeline.make(name, options, body)`. By default a pipeline reports one combined check (`checks: "pipeline"`), or set `checks: "job"` to create a check run per job. When every job in a run is skipped, the pipeline fails by default (`whenNothingRuns: "fail"`); set `whenNothingRuns: "pass"` if skipping all jobs should succeed.
+Define a pipeline with `Pipeline.make(name, options, body)`. By default a pipeline reports one combined check (`checks: "pipeline"`), or set `checks: "job"` to create a check run per job. Optionally override the pipeline check/status context and descriptions with `statusContext` and `statusDescriptions: { pending?, success?, failure? }`. When every job in a run is skipped, the pipeline fails by default (`whenNothingRuns: "fail"`); set `whenNothingRuns: "pass"` if skipping all jobs should succeed.
 
 ```ts
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
-import { Expr, Job, Pipeline, Step, Trigger } from "@cf-ci/pipeline"
+import { Expr, Job, Pipeline, Step, Trigger } from "cf-ci/pipeline"
 
 export const ci = Pipeline.make(
   "ci",
@@ -136,7 +136,7 @@ export const prCheck = Pipeline.make(
 
 ```ts
 import * as Effect from "effect/Effect"
-import { Expr, Job, Network, Pipeline, Step, Trigger } from "@cf-ci/pipeline"
+import { Expr, Job, Network, Pipeline, Step, Trigger } from "cf-ci/pipeline"
 
 export const build = Pipeline.make(
   "build",
@@ -190,6 +190,7 @@ Core `Job.make` options:
 - `checkout`: `false` or `{ depth?, ref? }` (defaults to `{ depth: 1 }`). `checkout.ref` is allowed only on `Job.once`.
 - `env`: `Readonly<Record<string, In<string>>>`.
 - `github`: installation token permissions, e.g. `{ contents: "read" }` (`contents: "write"` is allowed only on `Job.once`).
+- `commitStatus`: `{ context, successDescription?, failureDescription? }`. Publishes a dedicated check/commit status under `context` once all instances of this job finish (unless every instance was skipped). Cannot be empty or collide with `statusContext` or another job's `commitStatus.context`.
 
 ## Steps
 
@@ -222,7 +223,7 @@ The sandbox re-evaluates the bundle stored with the plan and aborts with `PlanDr
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
 import { ChildProcess, ChildProcessSpawner } from "effect/process"
-import { Expr, Job, Step } from "@cf-ci/pipeline"
+import { Expr, Job, Step } from "cf-ci/pipeline"
 
 class BuildError extends Schema.TaggedError<BuildError>()("BuildError", {
   message: Schema.String,
@@ -277,7 +278,7 @@ For a small decision — pick deploy targets from changed files, build a list, r
 ```ts
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
-import { Expr, Job, Step } from "@cf-ci/pipeline"
+import { Expr, Job, Step } from "cf-ci/pipeline"
 
 const targets = yield* Job.compute("targets", {
   input: { title: event.pullRequest.title, docs: Expr.filesChanged(["**"], { except: ["**/*.md"] }) },
@@ -409,7 +410,7 @@ yield* Job.split(
 ## Speed features
 
 ```ts
-import { Base, Cache, Disk, Expr, Job, Step } from "@cf-ci/pipeline"
+import { Base, Cache, Disk, Expr, Job, Step } from "cf-ci/pipeline"
 
 const nodeBase = Base.make("toolchain", {
   key: Expr.filesHash("pnpm-lock.yaml"),
@@ -464,7 +465,7 @@ To actually hit across branches, the install key must be **content-derived**, no
 Attach sidecar OCI images with `Service.oci(name, options)`. Services run in isolated mount and PID namespaces sharing `localhost` (`127.0.0.1`) with the job—no Docker daemon required.
 
 ```ts
-import { Job, Service, Step } from "@cf-ci/pipeline"
+import { Job, Service, Step } from "cf-ci/pipeline"
 
 yield* Job.make(
   "integration",
@@ -525,7 +526,7 @@ yield* Job.make(
 Declare secrets on a job using `Secret.bearer`, `Secret.header`, or `Secret.env`. Under `Policy.safe`, only `Job.once` with an `environment` receives secrets, and only from protected commits. Setting `environment` on `Job.make` is rejected by `describe` in plan v1.
 
 ```ts
-import { Job, Network, Secret, Step } from "@cf-ci/pipeline"
+import { Job, Network, Secret, Step } from "cf-ci/pipeline"
 
 yield* Job.once(
   "publish",
@@ -552,7 +553,7 @@ Use `Job.once` for deployments and side-effecting releases. Unlike `Job.make`, `
 ```ts
 import * as Effect from "effect/Effect"
 import * as Schema from "effect/Schema"
-import { Expr, Job, Network, Pipeline, Secret, Step, Trigger } from "@cf-ci/pipeline"
+import { Expr, Job, Network, Pipeline, Secret, Step, Trigger } from "cf-ci/pipeline"
 
 export const deploy = Pipeline.make(
   "deploy",
@@ -591,7 +592,7 @@ export const deploy = Pipeline.make(
 Set `nestedContainers: true` to start a `dockerd` daemon (`overlay2`, registry mirror `https://mirror.gcr.io`) beside the job's checkout. Pair it with `Disk.make("docker", { path: "/var/lib/docker" })` to carry image layers across runs.
 
 ```ts
-import { Disk, Job, Step } from "@cf-ci/pipeline"
+import { Disk, Job, Step } from "cf-ci/pipeline"
 
 yield* Job.make(
   "container-build",

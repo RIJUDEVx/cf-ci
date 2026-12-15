@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  # Only pull requests cancel superseded runs: on main, a cancelled latest
+  # run makes the README badge read as failing after a manual dispatch.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm build
+      - run: pnpm check-types
+      # Serial: the full suite spawns tar/zstd subprocesses per test file,
+      # and parallel workers on a shared 4-core runner starve them past
+      # their timeouts (cache-delta timed out at 60s under parallelism).
+      - run: pnpm exec vitest run --maxWorkers=1

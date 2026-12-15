@@ -82,11 +82,38 @@ export class HashCount extends Transform {
   }
 }
 
-/** Fails if the process exits non-zero. Attach before the process can exit. */
+/**
+ * Pipes `source` into a child's stdin, deliberately not via `pipeline()`:
+ * when the child exits while input is still in flight, pipeline() can wait
+ * forever on a `finish` that already passed (observed hanging a cache
+ * restore's decompressor on CI while the zstd process was long gone).
+ * Completion here is the child's own exit — read through `exited()` by the
+ * caller — which is stronger anyway: exit 0 proves the child consumed the
+ * stream through EOF, and a source error destroys the child's stdin so a
+ * truncated stream makes the child fail instead of passing silently.
+ * Errors on the child's stdin (EPIPE after an early exit) are swallowed for
+ * the same reason: the exit status carries the real failure.
+ */
+export function pipeInto(child: ChildProcess, source: Readable): void {
+  const stdin = stdinOf(child)
+  stdin.on("error", () => undefined)
+  source.on("error", (error: Error) => stdin.destroy(error))
+  source.pipe(stdin)
+}
+
+/**
+ * Fails if the process exits non-zero. Attach before the process can exit.
+ * Settles on `exit`, not `close`: `close` also waits for every stdio stream
+ * to close, and a caller that stops reading stdout early (a tar reader
+ * stopping at the zero block, leaving the trailer unread) leaves the pipe
+ * neither drained nor ended, so `close` may never fire even though the
+ * process is long gone. The exit code is known at `exit`; buffered stdout
+ * remains readable afterwards for whoever is still consuming it.
+ */
 function exited(child: ChildProcess, what: string): Promise<void> {
   return new Promise((resolve, reject) => {
     child.once("error", reject)
-    child.once("close", (code, signal) => {
+    child.once("exit", (code, signal) => {
       if (code === 0) resolve()
       else reject(new Error(`${what} failed: ${code === null ? `signal ${signal}` : `exit ${code}`}`))
     })
@@ -192,8 +219,11 @@ export async function createArchiveToMemoryOrFile(options: {
 }): Promise<ArchiveResult> {
   // COPYFILE_DISABLE stops bsdtar (macOS) from writing `._` metadata entries beside the files: they are not the cache's.
   const env = { ...process.env, COPYFILE_DISABLE: "1" }
+  // `-C` must come before `-T -`: GNU tar treats the `-T` names as file
+  // arguments, after which a `-C` is positional and has no effect (BSD tar
+  // accepts either order). The manifest is then read inside `cwd`.
   const tarArgs = options.noRecursion === true
-    ? ["-c", "-f", "-", "--no-recursion", "--null", "-T", "-", "-C", options.cwd]
+    ? ["-c", "-f", "-", "--no-recursion", "-C", options.cwd, "--null", "-T", "-"]
     : ["-c", "-f", "-", "-C", options.cwd, ...options.paths]
   const tar = spawnGroup("tar", tarArgs, { stdio: [options.noRecursion === true ? "pipe" : "ignore", "pipe", "pipe"], env })
   if (options.noRecursion === true) {
@@ -206,7 +236,8 @@ export async function createArchiveToMemoryOrFile(options: {
   if (zstdBinary) {
     const zstd = spawnGroup("zstd", ["-T0", `-${LEVEL}`, "-q", "-c"], { stdio: ["pipe", "pipe", "pipe"] })
     const zstdDone = exited(zstd, "zstd")
-    await Promise.all([pipeline(stdoutOf(tar), stdinOf(zstd)), pipeline(stdoutOf(zstd), counter, sink), tarDone, zstdDone])
+    pipeInto(zstd, stdoutOf(tar))
+    await Promise.all([pipeline(stdoutOf(zstd), counter, sink), tarDone, zstdDone])
   } else {
     const codec = createZstdCompress({ params: { [zlibConstants.ZSTD_c_compressionLevel]: LEVEL } })
     await Promise.all([pipeline(stdoutOf(tar), codec, counter, sink), tarDone])
@@ -228,8 +259,8 @@ export async function createArchive(options: { readonly cwd: string; readonly pa
 export function decompressStream(input: Readable): { readonly bytes: AsyncIterable<Uint8Array>; readonly done: Promise<void>; readonly close: () => void } {
   if (zstdBinary) {
     const zstd = spawnGroup("zstd", ["-d", "-q", "-c"], { stdio: ["pipe", "pipe", "pipe"] })
-    const pipeIn = pipeline(input, stdinOf(zstd))
-    const done = Promise.all([pipeIn, exited(zstd, "zstd")]).then(() => undefined)
+    pipeInto(zstd, input)
+    const done = exited(zstd, "zstd")
     done.catch(() => undefined)
     return {
       bytes: stdoutOf(zstd),

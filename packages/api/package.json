@@ -1,1 +1,36 @@
-{ "name": "@cf-ci/api", "version": "0.0.0", "private": true, "type": "module", "exports": { ".": "./src/index.ts" }, "dependencies": { "effect": "catalog:" } }
+{
+  "name": "@cf-ci/api",
+  "version": "0.1.0",
+  "private": true,
+  "description": "HTTP client and schemas for the cf-ci operator API: runs, logs, secrets, schedules and stats.",
+  "keywords": [
+    "ci",
+    "cloudflare",
+    "api-client",
+    "typescript",
+    "effect"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "homepage": "https://github.com/RIJUDEVx/cf-ci#readme",
+  "bugs": {
+    "url": "https://github.com/RIJUDEVx/cf-ci/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RIJUDEVx/cf-ci.git",
+    "directory": "packages/api"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "effect": "catalog:"
+  }
+}

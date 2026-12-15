@@ -1,0 +1,22 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "noEmit": false,
+    "declaration": true,
+    "outDir": "dist",
+    "rootDir": "src",
+    "rewriteRelativeImportExtensions": true,
+    "plugins": [],
+    "paths": {
+      "@cf-ci/api": [
+        "../api/dist/index.d.ts"
+      ],
+      "@cf-ci/vault": [
+        "../vault/dist/index.d.ts"
+      ]
+    }
+  },
+  "include": [
+    "src"
+  ]
+}

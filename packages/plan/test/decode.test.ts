@@ -377,6 +377,42 @@ describe("decodePlan rejects hostile bytes", () => {
     const decodedMg = await Effect.runPromise(decodePlan(encode(withMergeGroup)))
     expect(decodedMg.plan.pipelines[0]?.on).toEqual([{ _tag: "MergeGroup", branches: ["main"] }])
   })
+
+  it("rejects empty statusContext, empty commitStatus context, and colliding or duplicate status contexts", async () => {
+    const base = plan([job("check/build")]) as {
+      pipelines: Array<Record<string, unknown>>
+    } & Record<string, unknown>
+
+    await expectInvalid(
+      encode({ ...base, pipelines: [{ ...base.pipelines[0], statusContext: "   " }] }),
+      "empty statusContext",
+    )
+
+    await expectInvalid(
+      encode(plan([job("check/build", { extra: { commitStatus: { context: " " } } })])),
+      "empty commitStatus context",
+    )
+
+    await expectInvalid(
+      encode({
+        ...base,
+        pipelines: [{
+          ...base.pipelines[0],
+          statusContext: "ci/check",
+          jobs: [job("check/build", { extra: { commitStatus: { context: "ci/check" } } })],
+        }],
+      }),
+      'collides with the pipeline statusContext',
+    )
+
+    await expectInvalid(
+      encode(plan([
+        job("check/a", { extra: { commitStatus: { context: "ci/same" } } }),
+        job("check/b", { extra: { commitStatus: { context: "ci/same" } } }),
+      ])),
+      'duplicate commitStatus context "ci/same"',
+    )
+  })
 })
 
 describe("canonicalJson and sha256Hex", () => {

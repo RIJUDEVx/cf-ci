@@ -1,1 +1,36 @@
-{ "name": "@cf-ci/plan", "version": "0.0.0", "private": true, "type": "module", "exports": { ".": "./src/index.ts" }, "dependencies": { "effect": "catalog:" } }
+{
+  "name": "@cf-ci/plan",
+  "version": "0.1.0",
+  "private": true,
+  "description": "The frozen plan contract for cf-ci: encoders, decoders and schemas for pipeline plans evaluated from ci/index.ts.",
+  "keywords": [
+    "ci",
+    "continuous-integration",
+    "cloudflare",
+    "effect",
+    "typescript"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "homepage": "https://github.com/RIJUDEVx/cf-ci#readme",
+  "bugs": {
+    "url": "https://github.com/RIJUDEVx/cf-ci/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RIJUDEVx/cf-ci.git",
+    "directory": "packages/plan"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "files": [
+    "dist"
+  ],
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "effect": "catalog:"
+  }
+}

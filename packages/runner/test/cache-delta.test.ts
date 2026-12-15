@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process"
 import { createHash, randomBytes } from "node:crypto"
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os"
@@ -32,6 +33,43 @@ const scratches: string[] = []
 afterEach(() => {
   for (const dir of scratches.splice(0)) rmSync(dir, { recursive: true, force: true })
 })
+
+/**
+ * Names the step that hangs. This file has intermittently exceeded even a
+ * 180s timeout on GitHub's runners while passing in seconds locally and in
+ * Docker: tar/zstd subprocess pipelines can stall off-machine. A race with
+ * a short fuse turns "timed out" into the step and the live process table
+ * (which tar/zstd children are stuck, in what state).
+ */
+async function step<T>(name: string, promise: Promise<T>): Promise<T> {
+  let timer: NodeJS.Timeout | undefined
+  console.log(`step start: ${name} pid=${process.pid} uid=${process.getuid?.()}`)
+  try {
+    const result = await Promise.race([
+      promise,
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(() => {
+          let processes = ""
+          try {
+            processes = execFileSync("ps", ["-eo", "pid,ppid,stat,etime,args"], { encoding: "utf8", timeout: 5_000 })
+              .split("\n")
+              .filter((line) => /(zstd|tar) /.test(line) || /(zstd|tar)$/.test(line))
+              .slice(0, 20)
+              .join("\n")
+          } catch {
+            // The process table is diagnostics only.
+          }
+          reject(new Error(`step "${name}" did not finish in 20s\n${processes || "(no tar/zstd processes)"}`))
+        }, 20_000)
+        timer.unref()
+      }),
+    ])
+    console.log(`step done: ${name}`)
+    return result
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
 
 interface Sandbox {
   readonly base: string
@@ -73,7 +111,7 @@ function bufferDownloader(blobs: ReadonlyMap<string, Buffer>) {
 }
 
 describe("cache delta, in-memory packing, and layered restore", () => {
-  it("unchanged cache returns kind: unchanged without creating an archive", async () => {
+  it("unchanged cache returns kind: unchanged without creating an archive", { timeout: 60_000 }, async () => {
     const sb = sandbox()
     const cacheDir = join(sb.workdir, "node_modules/.cache")
     mkdirSync(cacheDir, { recursive: true })
@@ -102,7 +140,7 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     expect(existsSync(join(sb.base, "second.tar.zst"))).toBe(false)
   })
 
-  it("delta archive packs only changed files (no-recursion), deletes removed files, and restores cleanly", async () => {
+  it("delta archive packs only changed files (no-recursion), deletes removed files, and restores cleanly", { timeout: 180_000 }, async () => {
     const sb = sandbox()
     const cacheDir = join(sb.workdir, "node_modules/.cache")
     mkdirSync(join(cacheDir, "sub"), { recursive: true })
@@ -112,13 +150,13 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     writeFileSync(join(cacheDir, "sub/edit.txt"), "v1\n")
     const declared = [resolveCachePath("node_modules/.cache", sb.roots)]
 
-    const full = await archiveCacheSmart({
+    const full = await step("full archive", archiveCacheSmart({
       paths: declared,
       roots: sb.roots,
       stage: join(sb.base, "stage-1"),
       out: join(sb.base, "full.tar.zst"),
       memoryBudgetBytes: 8 * 1024 * 1024,
-    })
+    }))
     expect(full?.kind).toBe("full")
     if (full?.kind !== "full") throw new Error("expected full")
     expect(full.source.kind).toBe("memory")
@@ -130,14 +168,14 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     const future = new Date(Date.now() + 2000)
     utimesSync(editPath, future, future)
 
-    const delta = await archiveCacheSmart({
+    const delta = await step("delta archive", archiveCacheSmart({
       paths: declared,
       roots: sb.roots,
       stage: join(sb.base, "stage-2"),
       out: join(sb.base, "delta.tar.zst"),
       memoryBudgetBytes: 8 * 1024 * 1024,
       deltaFrom: { hitSha256: full.sha256, hitSnapshot: full.snapshot, chainDepth: 0 },
-    })
+    }))
     expect(delta?.kind).toBe("delta")
     if (delta?.kind !== "delta") throw new Error("expected delta")
     expect(delta.baseSha256).toBe(full.sha256)
@@ -148,10 +186,10 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     const deltaBytes = sourceToBuffer(delta.source)
     const deltaEntries: string[] = []
     const stream = decompressStream(Readable.from([deltaBytes]))
-    await forEachTarEntry(stream.bytes, async (entry) => {
+    await step("list delta entries", forEachTarEntry(stream.bytes, async (entry) => {
       deltaEntries.push(entry.name)
-    })
-    await stream.done
+    }))
+    await step("delta decompressor done", stream.done)
     expect(deltaEntries).toEqual(["w/node_modules/.cache/sub/edit.txt"])
 
     // Wipe workspace cache and restore both layers in order.
@@ -160,7 +198,7 @@ describe("cache delta, in-memory packing, and layered restore", () => {
       ["mem://full", sourceToBuffer(full.source)],
       ["mem://delta", deltaBytes],
     ])
-    const restored = await restoreCacheLayers({
+    const restored = await step("restore layers", restoreCacheLayers({
       layers: [
         { url: "mem://full", sha256: full.sha256 },
         { url: "mem://delta", sha256: delta.sha256, deleted: delta.deleted },
@@ -168,7 +206,7 @@ describe("cache delta, in-memory packing, and layered restore", () => {
       roots: sb.roots,
       declared,
       downloader: bufferDownloader(blobs),
-    })
+    }))
 
     expect(readFileSync(join(cacheDir, "keep.bin")).equals(big)).toBe(true)
     expect(readFileSync(editPath, "utf8")).toBe("v2-updated\n")
@@ -177,7 +215,7 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     expect(restored.snapshot.fileCount).toBe(2)
   })
 
-  it("refuses hostile deleted paths in a layer without deleting outside declared paths", async () => {
+  it("refuses hostile deleted paths in a layer without deleting outside declared paths", { timeout: 180_000 }, async () => {
     const sb = sandbox()
     const victim = join(sb.outside, "victim.txt")
     writeFileSync(victim, "untouched\n")
@@ -215,7 +253,7 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     expect(readFileSync(undeclared, "utf8")).toBe("keep\n")
   })
 
-  it("rejects a corrupted layer in restoreCacheLayers", async () => {
+  it("rejects a corrupted layer in restoreCacheLayers", { timeout: 60_000 }, async () => {
     const sb = sandbox()
     const cacheDir = join(sb.workdir, "node_modules/.cache")
     mkdirSync(cacheDir, { recursive: true })
@@ -242,7 +280,7 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     ).rejects.toBeInstanceOf(DigestMismatch)
   })
 
-  it("falls back to full archive when chainDepth >= 7 or changed > 50%", async () => {
+  it("falls back to full archive when chainDepth >= 7 or changed > 50%", { timeout: 60_000 }, async () => {
     const sb = sandbox()
     const cacheDir = join(sb.workdir, "node_modules/.cache")
     mkdirSync(cacheDir, { recursive: true })
@@ -275,7 +313,7 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     expect(resMaxDepth?.kind).toBe("full")
   })
 
-  it("spills to out file transparently when compressed archive exceeds memoryBudgetBytes", async () => {
+  it("spills to out file transparently when compressed archive exceeds memoryBudgetBytes", { timeout: 60_000 }, async () => {
     const sb = sandbox()
     const cacheDir = join(sb.workdir, "node_modules/.cache")
     mkdirSync(cacheDir, { recursive: true })
@@ -298,7 +336,7 @@ describe("cache delta, in-memory packing, and layered restore", () => {
     expect(spilled.sha256).toBe(sha256(fileBytes))
   })
 
-  it("snapshotCachePaths skips symlinks outside roots and diffCacheSnapshots ignores unsafe paths", async () => {
+  it("snapshotCachePaths skips symlinks outside roots and diffCacheSnapshots ignores unsafe paths", { timeout: 60_000 }, async () => {
     const sb = sandbox()
     const outsideDir = join(sb.outside, "secret")
     mkdirSync(outsideDir, { recursive: true })

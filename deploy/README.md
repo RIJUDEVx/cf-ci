@@ -9,6 +9,8 @@ Everything about running this install: the Cloudflare stack, one-time setup, and
 | `alchemy.run.ts` | Provisions one `CfCi` stack per stage: container policy, R2 bucket, Worker, Durable Objects. |
 | `src/worker.ts` | Worker entry: `controlPlane(...)` wiring for this install. |
 | `al.sh <alchemy args>` | Deploy entrypoint. Reads `.secrets/app.env` (or `.secrets/placeholder.env` + `.secrets/token.env` / `GITHUB_TOKEN`), generates missing keys, runs Alchemy non-interactively. |
+| `local.sh` | Runs the same stack locally via Alchemy emulation (`al.sh dev`): Worker in workerd, emulated Durable Objects and R2, job containers via Docker. No Cloudflare account needed. |
+| `install.mjs [--dry-run]` | Experimental installer wizard: preflight checks, questions (Cloudflare account/token, GitHub auth, repositories, public URL, stage), then build → deploy → warm → webhook → smoke run. `--dry-run` prints the plan and changes nothing. |
 
 ```sh
 CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN_FILE=... ./deploy/al.sh deploy --stage dev --yes

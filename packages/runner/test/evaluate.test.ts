@@ -52,6 +52,13 @@ describe("evaluate", () => {
     }
   })
 
+  it("the published package's specifier (cf-ci/pipeline) evaluates to the same plan", { timeout: 60_000 }, async () => {
+    const plain = expectOk(await evaluate(treeWith({ "ci/index.ts": SIMPLE_CI, "package.json": "{}" })))
+    const published = expectOk(await evaluate(treeWith({ "ci/index.ts": SIMPLE_CI.replace('"@cf-ci/pipeline"', '"cf-ci/pipeline"'), "package.json": "{}" })))
+    expect(published.planDigest).toBe(plain.planDigest)
+    expect(Buffer.from(published.bundle).equals(Buffer.from(plain.bundle))).toBe(true)
+  })
+
   it("the bundle and plan name no directory: sources are tree-relative, and the plan's bundle digest is the bundle's", { timeout: 60_000 }, async () => {
     const tree = treeWith({ "ci/index.ts": SIMPLE_CI, "package.json": "{}" })
     const outcome = expectOk(await evaluate(tree))

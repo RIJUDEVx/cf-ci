@@ -39,9 +39,17 @@ const spoolAt = async (path: string): Promise<{ readonly spool: Spool; readonly 
 
 describe("checkout with a pack from the claim", () => {
   const planes: Plane[] = []
+  const spools: Spool[] = []
   afterEach(async () => {
+    for (const s of spools.splice(0)) await s.close()
     for (const p of planes.splice(0)) await p.close()
   })
+
+  const openSpool = async (path: string) => {
+    const opened = await spoolAt(path)
+    spools.push(opened.spool)
+    return opened
+  }
 
   /** Only a checkout needs a plane: the pack and the git URL are served from it. */
   const plane = async (): Promise<Plane> => {
@@ -59,7 +67,7 @@ describe("checkout with a pack from the claim", () => {
     const bytes = packOf(repo.dir, sha)
     p.addTruncatedCacheObject("truncated-pack", bytes)
     const workdir = dir()
-    const spool = await spoolAt(join(dir(), "events.jsonl"))
+    const spool = await openSpool(join(dir(), "events.jsonl"))
 
     await checkout({
       workdir, url: `${p.origin}/git/repo`, sha, depth: 1, lease: "lease-token-9c1e",
@@ -88,7 +96,7 @@ describe("checkout with a pack from the claim", () => {
     await checkout({
       workdir, url: `${p.origin}/git/repo`, sha: claimed, depth: 1, lease: "lease-token-9c1e",
       pack: { url: `${p.origin}/cache/other-pack`, sha256: sha256(bytes), bytes: bytes.length },
-      redactor: new Redactor([]), spool: (await spoolAt(join(dir(), "events.jsonl"))).spool, signal: new AbortController().signal,
+      redactor: new Redactor([]), spool: (await openSpool(join(dir(), "events.jsonl"))).spool, signal: new AbortController().signal,
     })
 
     expect(gitIn(workdir, ["rev-parse", "HEAD"]).trim()).toBe(claimed)
@@ -103,7 +111,7 @@ describe("checkout with a pack from the claim", () => {
     const bytes = packOf(repo.dir, sha)
     p.addCacheObject("good-pack", bytes)
     const workdir = dir()
-    const spool = await spoolAt(join(dir(), "events.jsonl"))
+    const spool = await openSpool(join(dir(), "events.jsonl"))
 
     await checkout({
       workdir, url: `${p.origin}/git/repo`, sha, depth: 1, lease: "lease-token-9c1e",
@@ -134,7 +142,7 @@ describe("checkout with a pack from the claim", () => {
     await checkout({
       workdir, url: `${p.origin}/git/repo`, sha, depth: 1, lease: "lease-token-9c1e",
       pack: { url: `${p.origin}/cache/next-pack`, sha256: sha256(bytes), bytes: bytes.length },
-      redactor: new Redactor([]), spool: (await spoolAt(join(dir(), "events.jsonl"))).spool, signal: new AbortController().signal,
+      redactor: new Redactor([]), spool: (await openSpool(join(dir(), "events.jsonl"))).spool, signal: new AbortController().signal,
     })
 
     expect(gitIn(workdir, ["rev-parse", "HEAD"]).trim()).toBe(sha)

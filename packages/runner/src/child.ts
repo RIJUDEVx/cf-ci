@@ -63,7 +63,22 @@ export async function runChild(): Promise<void> {
   const send = (event: unknown): void => {
     channel.write(`${JSON.stringify(event)}\n`)
   }
-  const finish = (): void => {
+  // Flush stdout/stderr before exiting: pipe writes are async in Node, so a
+  // child that floods stdout and then exits loses whatever libuv has not yet
+  // handed to the kernel — and the parent's output byte cap with it. Writing
+  // an empty chunk and awaiting its callback waits until everything queued
+  // ahead of it has been flushed. (On macOS enough usually escapes before
+  // exit to trip the cap anyway; on Linux the exit reliably wins the race.)
+  const flush = (stream: NodeJS.WriteStream): Promise<void> =>
+    new Promise((resolve) => {
+      try {
+        stream.write("", () => resolve())
+      } catch {
+        resolve()
+      }
+    })
+  const finish = async (): Promise<void> => {
+    await Promise.all([flush(process.stdout), flush(process.stderr)])
     channel.end(() => process.exit(0))
   }
 

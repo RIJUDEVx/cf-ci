@@ -84,6 +84,27 @@ All Durable Objects in an install share one `locationHint` configured in `deploy
 
    Include `standard-2`: pipeline evaluation runs on `standard-2`.
 
+### Try the stack locally (Alchemy emulation)
+
+No Cloudflare account is needed to explore the install: Alchemy's `dev`
+mode runs the same stack locally (Worker in workerd, Durable Objects and
+R2 emulated, job containers through Docker).
+
+```bash
+pnpm install && pnpm build
+deploy/local.sh   # Docker must be running; console + API at http://localhost:1337
+```
+
+`deploy/local.sh` sets local defaults (stage `local`,
+`CF_CI_PUBLIC_URL=http://localhost:1337`, `CF_CI_REPOSITORIES=owner/repo`,
+overridable from the environment) and calls `deploy/al.sh dev`. The
+operator token is `CF_CI_OPERATOR_TOKEN` in `.secrets/placeholder.env`,
+generated on first run. Local state is in
+`deploy/.alchemy/state/CfCi/local`; delete it to start over. Cloning real
+GitHub repositories locally needs a `GITHUB_TOKEN` in `.secrets/token.env`
+(same permissions as the deployed PAT path). See
+[getting-started.md](getting-started.md#option-a-try-it-locally-emulated-no-cloud-account).
+
 ## Configuration
 
 ### Deploy and Worker environment variables
@@ -95,6 +116,7 @@ Configured via `deploy/alchemy.run.ts`, `deploy/al.sh`, and `packages/server/src
 | `CF_CI_STAGE` | — | Stage suffix for the Worker and R2 bucket (`cf-ci-<stage>`, default `dev`). |
 | `CF_CI_PUBLIC_URL` | `PUBLIC_URL` | Public HTTPS origin of the Worker (for example `https://ci.example.com`). |
 | `CF_CI_REPOSITORIES` | `REPOSITORIES` | Comma-separated `owner/repo` list. Deliveries and API calls for other repositories are dropped or refused. |
+| `CF_CI_PROTECTED_BRANCHES` | `PROTECTED_BRANCHES` | Optional comma-separated branch names treated as protected (defaults to `["main"]` in `controlPlane(...)`). |
 | `CF_CI_TOOLCHAIN_APT` | `TOOLCHAIN_APT` | Optional comma-separated Debian packages installed into the toolchain snapshot. |
 | `TOOLCHAIN_KEEP_DOCS` | `TOOLCHAIN_KEEP_DOCS` | Optional `"1"` / `"true"` to keep Debian docs and manpages in the toolchain snapshot (changes the toolchain digest). |
 | `NOTIFY_WEBHOOKS` | `NOTIFY_WEBHOOKS` | Optional JSON array of notification targets (`{ url, secret?, events?, repositories? }`) signed with `x-cf-ci-signature-256` and `x-cf-ci-timestamp`. |
@@ -245,6 +267,53 @@ The page prompts for the operator token, keeps it in `sessionStorage` for that b
 2. Deploy with `deploy/al.sh deploy --stage <stage> --yes`.
 
 `deploy/alchemy.run.ts` sets `codeUpdateStrategy` to deferred with a 30-second max delay, so the previous Worker version may serve for up to 30 seconds after deploy. Running containers stay alive across deploys; when an `Attempt` Durable Object wakes up, it re-arms egress interception and restarts its container monitor. If `packages/server/src/toolchain.ts` or `CF_CI_TOOLCHAIN_APT` changed, warm the new toolchain snapshots with `POST /api/warm`.
+
+### Back everything up before you need it
+
+`.secrets/` holds the install's keys, and some of them cannot be re-derived:
+
+- `CF_CI_VAULT_KEK` wraps every stored Vault secret. Losing it makes those secrets unreadable, permanently.
+- `CF_CI_SIGNING_KEY` and `CF_CI_OPERATOR_TOKEN` can be rotated by writing new values and redeploying; outstanding signed URLs and CLI logins break until they pick the new ones up.
+- A GitHub App private key can be regenerated in the App's settings; a PAT can be reissued.
+
+Copy `.secrets/` (mode `600`) to wherever you keep private backups. It is
+git-ignored; never commit it.
+
+### Uninstall
+
+```bash
+export CF_CI_PUBLIC_URL=https://ci.example.com CF_CI_REPOSITORIES=owner/repo
+CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN_FILE=... deploy/al.sh destroy --stage <stage> --yes
+```
+
+This deletes the Worker, the R2 bucket `cf-ci-<stage>`, the container class
+and their local Alchemy state. If the bucket still holds objects, empty it
+in the Cloudflare dashboard (R2 → the bucket) and re-run. Remove the
+repository webhook in each GitHub repo's Settings → Webhooks afterwards.
+
+### Publishing the npm package
+
+Users install one package: `cf-ci` on npm. It bundles the workspace
+packages `plan`, `api`, `vault`, `pipeline` and `cli` — which stay
+`@cf-ci/*` and private inside the monorepo — as subpaths (`cf-ci/pipeline`,
+`cf-ci/plan`, `cf-ci/api`, `cf-ci/vault`) plus the `cf-ci` bin. The server
+evaluator resolves the same `cf-ci/pipeline` and `cf-ci/plan` specifiers
+to `@cf-ci/pipeline` and `@cf-ci/plan` in its home (see `SHARED` in
+`packages/runner/src/bundle.ts`), so one import works in the user's editor
+and on the server.
+
+```bash
+pnpm build:cf-ci           # build the five dist folders, assemble packages/cf-ci/dist
+pnpm publish:cf-ci         # build, then pnpm publish --filter cf-ci --access public
+npm login                  # once, on the machine that publishes
+```
+
+`scripts/build-cf-ci-package.mjs` copies each built `dist/` into
+`packages/cf-ci/dist/<name>/` and rewrites cross-package imports to relative
+paths between those folders. Bump `packages/cf-ci/package.json` (and the
+five internal versions with it) per release and tag it. A dry run
+(`pnpm publish --filter cf-ci --access public --dry-run --no-git-checks`)
+verifies the tarball without an npm login.
 
 ## Troubleshooting
 

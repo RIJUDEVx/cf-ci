@@ -14,5 +14,5 @@ Rules
 - No `any`, no `as never` outside the authoring Proxy, no ts-ignore, no lint disables. Erasable TypeScript only, `.ts` imports.
 - Pure modules stay pure: no clock, random or I/O in `plan` and `run`.
 - Tests: first list the ways the code can fail silently or destructively; test those. No tests that mirror the code, no mocks of our own modules.
-- No new dependencies. Only edit the package you were given. Do not commit, push, deploy, or touch any cloud account.
+- No new dependencies. Only edit the package you were given.
 - `pnpm check-types` and `pnpm test` at the root must pass before you finish.

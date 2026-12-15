@@ -88,9 +88,11 @@ it("falls back to the process source when cgroups are absent and never throws", 
   const missing = await readResourceSnapshot({ cgroupRoot: join(root, "nope") })
   expect(missing.source).toBe("process")
 
-  // No options on this non-Linux machine must not throw.
+  // No options: on a non-Linux machine the source is process; on Linux it
+  // reads the host cgroups when they exist. Either way it must not throw.
   const bare = await readResourceSnapshot()
-  expect(bare.source).toBe("process")
+  if (process.platform === "linux") expect(["process", "cgroup2"]).toContain(bare.source)
+  else expect(bare.source).toBe("process")
 })
 
 it("clamps malformed or negative cgroup numbers to >= 0 without dropping the source", async () => {

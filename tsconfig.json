@@ -4,6 +4,21 @@
     "strict": true, "exactOptionalPropertyTypes": true, "noUncheckedIndexedAccess": true, "noImplicitOverride": true,
     "noUnusedLocals": true, "verbatimModuleSyntax": true, "isolatedModules": true, "skipLibCheck": true, "noEmit": true,
     "allowImportingTsExtensions": true, "erasableSyntaxOnly": true, "types": ["node"],
+    "paths": {
+      "@cf-ci/api": ["./packages/api/src/index.ts"],
+      "@cf-ci/blobs": ["./packages/blobs/src/index.ts"],
+      "@cf-ci/cli": ["./packages/cli/src/index.ts"],
+      "@cf-ci/console": ["./packages/console/src/index.ts"],
+      "@cf-ci/github": ["./packages/github/src/index.ts"],
+      "@cf-ci/pipeline": ["./packages/pipeline/src/index.ts"],
+      "@cf-ci/plan": ["./packages/plan/src/index.ts"],
+      "@cf-ci/run": ["./packages/run/src/index.ts"],
+      "@cf-ci/runner": ["./packages/runner/src/index.ts"],
+      "@cf-ci/server": ["./packages/server/src/index.ts"],
+      "@cf-ci/vault": ["./packages/vault/src/index.ts"],
+      "cf-ci/pipeline": ["./packages/pipeline/src/index.ts"],
+      "cf-ci/plan": ["./packages/plan/src/index.ts"]
+    },
     "plugins": [{ "name": "@effect/language-service", "diagnostics": true, "includeSuggestionsInTsc": false, "ignoreEffectSuggestionsInTscExitCode": true, "ignoreEffectWarningsInTscExitCode": true }]
   },
   "include": ["packages/*/src", "packages/*/test", "vitest.config.ts"],

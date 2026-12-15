@@ -1,15 +1,30 @@
 # cf-ci
 
-Self-hosted CI on Cloudflare: write pipelines in TypeScript (Effect) inside your repository's `ci/` folder, run jobs on Cloudflare Containers, and own the install.
+[![CI](https://github.com/RIJUDEVx/cf-ci/actions/workflows/ci.yml/badge.svg)](https://github.com/RIJUDEVx/cf-ci/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-> Early and experimental: expect breaking changes, and do not give it production credentials yet.
+**Self-hosted CI that runs on your own Cloudflare account.** Write your
+pipeline in TypeScript inside your repo's `ci/` folder, and cf-ci runs each
+job on a Cloudflare Container that boots in about a second — with
+dependencies already installed, caches shared across runs, and unlimited
+parallel machines. You own the install, the machines, and the bill
+(machine-seconds only).
+
+```text
+push / pull request ─▶ your cf-ci Worker ─▶ Cloudflare Containers ─▶ green or red check on GitHub
+        ▲                    │
+        └──── commit status / check run ────┘
+```
+
+> Early and experimental: expect breaking changes, and do not give it
+> production credentials yet.
 
 ## A pipeline
 
 ```ts
 // ci/index.ts
 import * as Effect from "effect/Effect"
-import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "@cf-ci/pipeline"
+import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "cf-ci/pipeline"
 
 const deps = Base.make("deps", {
   key: Expr.filesHash("pnpm-lock.yaml"),
@@ -38,6 +53,63 @@ const ci = Pipeline.make(
 export default Repository.make({ pipelines: [ci] })
 ```
 
+More complete, copy-paste versions live in [examples/](examples/):
+Node + pnpm, Python + uv, and Go.
+
+## Try it locally — no Cloudflare account
+
+The whole control plane runs on your machine through Alchemy's local
+emulation (Worker in workerd, Durable Objects and R2 emulated, job
+containers via Docker):
+
+```bash
+pnpm install && pnpm build
+deploy/local.sh        # needs Docker running
+```
+
+Open <http://localhost:1337> for the console. The operator token to sign in
+with is `CF_CI_OPERATOR_TOKEN` in `.secrets/placeholder.env` (generated on
+first run). Copy an [example](examples/) `ci/` folder into a test repo to
+see real runs; cloning from GitHub additionally needs a `GITHUB_TOKEN` in
+`.secrets/token.env` — see
+[Getting started: try locally](docs/getting-started.md#option-a-try-it-locally-emulated-no-cloud-account).
+
+## What you need
+
+| To | You need |
+| --- | --- |
+| Try locally | Node ≥ 24, pnpm, Docker |
+| Run for real | a Cloudflare account on a Workers Paid plan (Containers and Dynamic Workers are paid features), a GitHub repository, and either a fine-grained PAT or a GitHub App (below) |
+| Write pipelines | TypeScript with the one `cf-ci` package (dev dependency for editor support: `pnpm add -D cf-ci effect`, then `import ... from "cf-ci/pipeline"`) |
+
+### GitHub auth: pick one
+
+| | Personal access token | GitHub App |
+| --- | --- | --- |
+| Setup | Create a fine-grained PAT scoped to your repo, add one repo webhook | One-time manifest flow (`deploy/create-app.mjs`) |
+| Reports back as | Commit statuses (`cf-ci`, `cf-ci / <pipeline>`) | Check Runs with Approve/Cancel buttons |
+| Fork PR approval | `cf-ci approve` CLI or console | GitHub button |
+| Best for | Solo devs and small teams, fastest setup | Teams that want GitHub-native check UX, multiple repos |
+
+Either way, one install serves every developer on the repo — see
+[docs/team-setup.md](docs/team-setup.md).
+
+## Install on your Cloudflare account
+
+1. `pnpm install && pnpm build`
+2. Choose GitHub auth (table above):
+   - **GitHub App**: `node deploy/create-app.mjs https://ci.example.com my-cf-ci [org] [--deployments]`, then install the App on your repositories.
+   - **Personal access token**: `export GITHUB_TOKEN=github_pat_...` (or `.secrets/token.env`), optionally with a repository webhook at `https://ci.example.com/github`.
+3. `export CF_CI_PUBLIC_URL=https://ci.example.com CF_CI_REPOSITORIES=owner/repo`
+   (for Docker in jobs, also `export CF_CI_TOOLCHAIN_APT=docker.io,docker-cli,docker-buildx,iptables`).
+4. `CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN_FILE=... deploy/al.sh deploy --stage dev --yes`
+   — or let the experimental wizard ask and run it for you: `node deploy/install.mjs --dry-run` shows the plan first.
+5. `deploy/api.sh "/api/warm?size=standard-2&size=standard-3&size=standard-4" -X POST` until every size returns `true`, add the webhook, push, and watch the first check go green on GitHub.
+
+Step-by-step with exact token permissions is in
+[docs/getting-started.md](docs/getting-started.md); configuration, API,
+upgrade and uninstall are in [docs/operations.md](docs/operations.md).
+
 ## Why it is fast
 
 - [Bases](docs/pipelines.md#speed-features): snapshots the machine's disk once per key so later jobs boot with dependencies installed.
@@ -62,28 +134,31 @@ Fast to start and to fetch, slow per CPU core and on disk writes (Cloudflare's l
 
 **Not yet**: platforms other than Cloudflare.
 
-## Install
-
-1. `pnpm install && pnpm build`
-2. Choose GitHub auth:
-   - **GitHub App**: `node deploy/create-app.mjs https://ci.example.com my-cf-ci [org] [--deployments]`, then install the App on the repositories you want.
-   - **Personal access token (no GitHub App)**: `export GITHUB_TOKEN=github_pat_...` (or save `GITHUB_TOKEN=...` in `.secrets/token.env`). Optionally add a repository webhook pointing to `https://ci.example.com/github` with `GITHUB_WEBHOOK_SECRET`.
-3. `export CF_CI_PUBLIC_URL=https://ci.example.com CF_CI_REPOSITORIES=owner/repo` (for Docker in jobs, also `export CF_CI_TOOLCHAIN_APT=docker.io,docker-cli,docker-buildx,iptables`).
-4. `CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN_FILE=... deploy/al.sh deploy --stage dev --yes`
-5. `deploy/api.sh "/api/warm?size=standard-2&size=standard-3&size=standard-4" -X POST` until every size returns `true`.
-
-See [docs/operations.md](docs/operations.md) for configuration, API endpoints, and CLI commands.
-
 ## Docs
 
+- [docs/getting-started.md](docs/getting-started.md) — try locally, then install, then your first green check
 - [docs/pipelines.md](docs/pipelines.md) — writing pipelines
-- [docs/operations.md](docs/operations.md) — running an install
+- [docs/operations.md](docs/operations.md) — running an install: configuration, API, upgrade, uninstall
 - [docs/team-setup.md](docs/team-setup.md) — multi-developer repo setup without a GitHub App
 - [docs/architecture.md](docs/architecture.md) — how it works, for contributors
 - [docs/roadmap.md](docs/roadmap.md) — roadmap
 - [docs/features/](docs/features/) — cf-ci's features by name: machines, fan-out, warm starts, caches, disks, test splitting, CLI and observability
 - [docs/design/](docs/design/) — original design notes
 - [bench/README.md](bench/README.md) — benchmark suite, latest results, method, and caveats
+
+## The npm package
+
+One package on npm: [`cf-ci`](https://www.npmjs.com/package/cf-ci).
+
+- In your repo: `pnpm add -D cf-ci effect` gives your editor the pipeline API (`effect` is a peer dependency, so your pipeline and the package share one Effect instance)
+  (`import { Pipeline, Job, Step, Trigger } from "cf-ci/pipeline"`). The
+  server provides the same modules when it evaluates `ci/index.ts`, so the
+  import works on both sides.
+- On your machine: `pnpm add -g cf-ci` (or `pnpm dlx cf-ci ...`) gives you
+  the `cf-ci` command — dispatch, logs, secrets, approvals.
+- Subpaths `cf-ci/plan`, `cf-ci/api` and `cf-ci/vault` carry the plan
+  contract, the operator-API client and the sealed-secrets cryptography
+  the other two build on.
 
 ## Layout
 
@@ -101,6 +176,7 @@ packages/          libraries that compose into an install
   console          web console
   cli              CLI
 deploy/            the install: stack, setup, and operator commands
+examples/          copy-paste ci/index.ts for Node, Python and Go repos
 bench/             benchmark: vendored runnersbench, cf-ci runner, page, results
 docs/              user and design docs
 ```

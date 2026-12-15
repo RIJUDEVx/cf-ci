@@ -1388,6 +1388,7 @@ export class Run extends DurableObject<Env> {
       for (const job of pipeline?.jobs ?? []) {
         const status = job.commitStatus
         if (status === undefined) continue
+        if (this.get<boolean>(`jobStatus:${job.id}`) === true) continue
         const entries = v.jobs.filter((j) => j.job === job.id)
         if (entries.length === 0 || entries.some((j) => !finished.has(j.status))) continue
         if (entries.every((j) => j.status === "skipped")) continue
@@ -1406,6 +1407,7 @@ export class Run extends DurableObject<Env> {
           detailsUrl: `${this.env.PUBLIC_URL}/#/run/${v.run.id}`,
           output: { title: description, summary: description },
         })
+        this.set(`jobStatus:${job.id}`, true)
       }
       this.set("publishedAt", Date.now())
       await listed

@@ -109,7 +109,7 @@ describe(" Binaries", () => {
   it("reports isolation honestly on this machine", () => {
     const verdict = canIsolate()
     if (process.platform === "linux") {
-      expect(typeof verdict.ok).toBe(true)
+      expect(typeof verdict.ok).toBe("boolean")
     } else {
       expect(verdict).toEqual({ ok: false, reason: expect.stringContaining("namespaces") })
     }

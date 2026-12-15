@@ -6,7 +6,7 @@ import { basename, join } from "node:path"
 import type { Writable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { createZstdCompress, createZstdDecompress, constants as zlibConstants } from "node:zlib"
-import { downloadOrdered, HashCount, onPath, type Digest } from "./archive.ts"
+import { downloadOrdered, HashCount, onPath, pipeInto, type Digest } from "./archive.ts"
 import { spawnGroup, stdinOf, stdoutOf, terminateGroup } from "./process.ts"
 
 /** Compression level for disk archives, the same as for caches and artifacts (see archive.ts). */
@@ -53,7 +53,8 @@ export async function packDisk(options: { readonly path: string; readonly out: s
   if (zstdBinary) {
     const zstd = spawnGroup("zstd", ["-T0", `-${LEVEL}`, "-q", "-c"], { stdio: ["pipe", "pipe", "pipe"] })
     const zstdDone = exited(zstd, "zstd")
-    await Promise.all([pipeline(stdoutOf(tar), stdinOf(zstd)), pipeline(stdoutOf(zstd), counter, sink), tarDone, zstdDone])
+    pipeInto(zstd, stdoutOf(tar))
+    await Promise.all([pipeline(stdoutOf(zstd), counter, sink), tarDone, zstdDone])
   } else {
     const codec = createZstdCompress({ params: { [zlibConstants.ZSTD_c_compressionLevel]: LEVEL } })
     await Promise.all([pipeline(stdoutOf(tar), codec, counter, sink), tarDone])
@@ -84,12 +85,14 @@ function extractor(dest: string): { readonly stdin: Writable; readonly done: Pro
     // Not swallowed: `writeInto` reads it. A pipe to a child that has died raises 'error' once, and an unhandled one
     // would end the runner process instead of the restore.
     stdin.on("error", () => undefined)
-    const done = Promise.all([pipeline(stdoutOf(zstd), stdinOf(tar)), tarDone, exited(zstd, "zstd")]).then(() => undefined)
+    pipeInto(tar, stdoutOf(zstd))
+    const done = Promise.all([tarDone, exited(zstd, "zstd")]).then(() => undefined)
     done.catch(() => undefined)
     return { stdin, done, stop: () => terminateGroup(zstd) }
   }
   const decoder = createZstdDecompress()
-  const done = Promise.all([pipeline(decoder, stdinOf(tar)), tarDone]).then(() => undefined)
+  pipeInto(tar, decoder)
+  const done = tarDone
   done.catch(() => undefined)
   return {
     stdin: decoder,
@@ -189,11 +192,18 @@ export async function restoreDisk(options: { readonly url: string; readonly sha2
 
 /**
  * Whether anything under `path` (including `path` itself, so a deletion counts through its parent's new ctime) has
- * a ctime or mtime after `since`. Stops at the first hit. Links are never followed (`lstat`, and a link to a
+ * a ctime or mtime at or after `since` (minus a 2 ms allowance). The comparison is `>=`, not `>`, and not exact:
+ * `since` is a millisecond epoch from `Date.now()`, while filesystem timestamps and the wall clock can disagree
+ * by about a millisecond on virtualized runners (measured on GitHub's: a file created after `since` was taken
+ * carried a timestamp 0.05 ms below it). A strict comparison reads such a change as unchanged and the save is
+ * skipped silently. The price is a false positive only for changes in the 2 ms before `since` — for a disk that
+ * means one unnecessary save, never a missed one.
+ * Stops at the first hit. Links are never followed (`lstat`, and a link to a
  * directory is not a directory) and other filesystems are never entered, so a disk cannot report changes from
  * outside itself. A missing `path` never counts as changed.
  */
-export async function diskChanged(path: string, since: number /* ms epoch */): Promise<boolean> {
+export async function diskChanged(path: string, sinceInput: number /* ms epoch */): Promise<boolean> {
+  const since = sinceInput - 2
   let root: Stats
   try {
     root = await lstat(path)
@@ -201,7 +211,7 @@ export async function diskChanged(path: string, since: number /* ms epoch */): P
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return false
     throw error
   }
-  if (root.ctimeMs > since || root.mtimeMs > since) return true
+  if (root.ctimeMs >= since || root.mtimeMs >= since) return true
   const dev = root.dev
   const stack: string[] = [path]
   while (stack.length > 0) {
@@ -225,7 +235,7 @@ export async function diskChanged(path: string, since: number /* ms epoch */): P
         throw error
       }
       if (info.dev !== dev) continue
-      if (info.ctimeMs > since || info.mtimeMs > since) return true
+      if (info.ctimeMs >= since || info.mtimeMs >= since) return true
       if (info.isDirectory()) stack.push(full)
     }
   }

@@ -153,7 +153,12 @@ it("diskChanged misses nothing it names: creations, deletions, and a missing fol
 
   // A file added anywhere under the folder, and nothing else, reads as changed.
   writeFileSync(join(dir, "sub", "b.txt"), "b\n")
-  expect(await diskChanged(dir, since)).toBe(true)
+  const bStat = statSync(join(dir, "sub", "b.txt"))
+  const subStat = statSync(join(dir, "sub"))
+  expect(
+    await diskChanged(dir, since),
+    `since=${since} b.ctimeMs=${bStat.ctimeMs} b.mtimeMs=${bStat.mtimeMs} sub.ctimeMs=${subStat.ctimeMs} sub.mtimeMs=${subStat.mtimeMs} now=${Date.now()}`,
+  ).toBe(true)
 
   // Deleting it counts too, through its parent's new ctime.
   rmSync(join(dir, "sub", "b.txt"))

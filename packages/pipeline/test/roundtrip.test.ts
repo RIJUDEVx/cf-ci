@@ -85,4 +85,30 @@ suite("paper-test round trip", () => {
     expect(job?.holdOnFailureMillis).toBe(300_000)
     expect(job?.previewPort).toBe(3000)
   })
+
+  it("roundtrips pipeline statusContext, statusDescriptions, and job commitStatus", async () => {
+    const p = Pipeline.make(
+      "ci",
+      {
+        on: [Trigger.push()],
+        statusContext: "ci/all",
+        statusDescriptions: { pending: "Running", success: "Green", failure: "Red" },
+      },
+      () => Job.make(
+        "test",
+        { commitStatus: { context: "ci/test", successDescription: "Passed", failureDescription: "Failed" } },
+        Step.sh`echo ok`,
+      ),
+    )
+    const { plan } = await Effect.runPromise(describe(Repository.make({ pipelines: [p], reads: [] }), { files: {}, bundle }))
+    const bytes = new TextEncoder().encode(canonicalJson(Schema.encodeSync(Plan)(plan) as unknown))
+    const decoded = await Effect.runPromise(decodePlan(bytes))
+    expect(decoded.plan.pipelines[0]?.statusContext).toBe("ci/all")
+    expect(decoded.plan.pipelines[0]?.statusDescriptions).toEqual({ pending: "Running", success: "Green", failure: "Red" })
+    expect(decoded.plan.pipelines[0]?.jobs[0]?.commitStatus).toEqual({
+      context: "ci/test",
+      successDescription: "Passed",
+      failureDescription: "Failed",
+    })
+  })
 })

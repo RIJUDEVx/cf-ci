@@ -11,3 +11,5 @@ packages/server/src/generated
 
 __pycache__/
 *.pyc
+
+packages/cf-ci/dist-src

@@ -12,7 +12,7 @@
  * Bump `ROUND` (lowercase `[a-z0-9-]` so disk names stay valid) before each fresh round so
  * cache keys and disk names start empty.
  */
-import { Cache, Disk, Expr, Job, type JobRef, Network, Pipeline, Step, Trigger } from "@cf-ci/pipeline"
+import { Cache, Disk, Expr, Job, type JobRef, Network, Pipeline, Step, Trigger } from "cf-ci/pipeline"
 import { Effect } from "effect"
 
 const ROUND = "r0"

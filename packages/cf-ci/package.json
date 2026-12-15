@@ -1,0 +1,69 @@
+{
+  "name": "cf-ci",
+  "version": "0.1.0",
+  "description": "Self-hosted CI on Cloudflare Containers: write pipelines in TypeScript with cf-ci/pipeline, and drive your install with the cf-ci CLI.",
+  "keywords": [
+    "ci",
+    "continuous-integration",
+    "cloudflare",
+    "cloudflare-workers",
+    "cloudflare-containers",
+    "durable-objects",
+    "pipelines",
+    "typescript",
+    "effect",
+    "self-hosted"
+  ],
+  "license": "MIT",
+  "type": "module",
+  "homepage": "https://github.com/RIJUDEVx/cf-ci#readme",
+  "bugs": {
+    "url": "https://github.com/RIJUDEVx/cf-ci/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RIJUDEVx/cf-ci.git",
+    "directory": "packages/cf-ci"
+  },
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "cf-ci": "./dist/cli/bin.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist-src/cli/index.ts",
+      "default": "./dist/cli/index.js"
+    },
+    "./pipeline": {
+      "types": "./dist-src/pipeline/index.ts",
+      "default": "./dist/pipeline/index.js"
+    },
+    "./plan": {
+      "types": "./dist-src/plan/index.ts",
+      "default": "./dist/plan/index.js"
+    },
+    "./api": {
+      "types": "./dist-src/api/index.ts",
+      "default": "./dist/api/index.js"
+    },
+    "./vault": {
+      "types": "./dist-src/vault/index.ts",
+      "default": "./dist/vault/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "dist-src"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
+  "dependencies": {
+    "@effect/platform-node": "catalog:"
+  },
+  "peerDependencies": {
+    "effect": "^4.1.7"
+  }
+}

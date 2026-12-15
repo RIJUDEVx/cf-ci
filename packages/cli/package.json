@@ -1,11 +1,36 @@
 {
   "name": "@cf-ci/cli",
-  "version": "0.0.0",
+  "version": "0.1.0",
   "private": true,
+  "description": "The cf-ci command line: dispatch and watch runs, stream logs, manage secrets and schedules, approve fork pull requests.",
+  "keywords": [
+    "ci",
+    "continuous-integration",
+    "cloudflare",
+    "cli",
+    "typescript",
+    "effect"
+  ],
+  "license": "MIT",
   "type": "module",
+  "homepage": "https://github.com/RIJUDEVx/cf-ci#readme",
+  "bugs": {
+    "url": "https://github.com/RIJUDEVx/cf-ci/issues"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/RIJUDEVx/cf-ci.git",
+    "directory": "packages/cli"
+  },
+  "engines": {
+    "node": ">=24"
+  },
   "bin": {
     "cf-ci": "./src/bin.ts"
   },
+  "files": [
+    "dist"
+  ],
   "exports": {
     ".": "./src/index.ts"
   },
