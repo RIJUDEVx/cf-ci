@@ -18,6 +18,13 @@ export function gatewayTrust(source: NodeJS.ProcessEnv, target: string = join(tm
     const own = readFileSync(extra, "utf8")
     const system = SYSTEM.map((f) => { try { return readFileSync(f, "utf8") } catch { return "" } }).find((t) => t !== "") ?? ""
     writeFileSync(target, `${system}\n${own}`, { mode: 0o644 })
-    return { NODE_EXTRA_CA_CERTS: extra, DENO_CERT: target, ...Object.fromEntries(BUNDLE.map((n) => [n, target])) }
+    return {
+      NODE_EXTRA_CA_CERTS: extra,
+      DENO_CERT: target,
+      // uv's rustls verifier ignores SSL_CERT_FILE unless native/system certs are enabled;
+      // with UV_SYSTEM_CERTS set it uses the platform store, which reads SSL_CERT_FILE.
+      UV_SYSTEM_CERTS: "1",
+      ...Object.fromEntries(BUNDLE.map((n) => [n, target])),
+    }
   } catch { return { NODE_EXTRA_CA_CERTS: extra } }
 }

@@ -8,7 +8,7 @@ Everything about running this install: the Cloudflare stack, one-time setup, and
 | --- | --- |
 | `alchemy.run.ts` | Provisions one `CfCi` stack per stage: container policy, R2 bucket, Worker, Durable Objects. |
 | `src/worker.ts` | Worker entry: `controlPlane(...)` wiring for this install. |
-| `al.sh <alchemy args>` | Deploy entrypoint. Reads `.secrets/app.env`, generates missing keys, runs Alchemy non-interactively. |
+| `al.sh <alchemy args>` | Deploy entrypoint. Reads `.secrets/app.env` (or `.secrets/placeholder.env` + `.secrets/token.env` / `GITHUB_TOKEN`), generates missing keys, runs Alchemy non-interactively. |
 
 ```sh
 CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN_FILE=... ./deploy/al.sh deploy --stage dev --yes

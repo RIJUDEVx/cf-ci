@@ -46,7 +46,7 @@ export interface RunSpec {
   readonly deliveredAt?: number
 }
 type Job = PlanJob
-interface Times { queuedAt?: number; startedAt?: number; claimedAt?: number; bootMs?: number; finishedAt?: number; overheadMs?: number; reason?: string }
+interface Times { queuedAt?: number; startedAt?: number; claimedAt?: number; bootMs?: number; finishedAt?: number; overheadMs?: number; reason?: string; failureMessage?: string }
 
 export interface AttemptStats {
   readonly cpuMs?: number
@@ -691,7 +691,10 @@ export class Run extends DurableObject<Env> {
       claim: (leaseUntil) => this.claimed(attempt, leaseUntil),
       report: (report) => {
         // A compute has no step log, so its failure is kept as the job's reason, where the console and API show it.
-        if (report.status !== "success") this.note(instance, `compute: ${report.failure?.message ?? report.status}`)
+        if (report.status !== "success") {
+          this.note(instance, `compute: ${report.failure?.message ?? report.status}`)
+          this.noteFailure(instance, report.failure?.message ?? report.status)
+        }
         return this.apply({ _tag: "Reported", attempt: attempt as AttemptId, report })
       },
     })
@@ -751,6 +754,11 @@ export class Run extends DurableObject<Env> {
   private note(instance: InstanceKey, text: string): void {
     const times = this.get<Record<string, Times>>("times") ?? {}
     times[metaKey(instance)] = { ...times[metaKey(instance)], reason: text.slice(0, 1000) }
+    this.set("times", times)
+  }
+  private noteFailure(instance: InstanceKey, text: string): void {
+    const times = this.get<Record<string, Times>>("times") ?? {}
+    times[metaKey(instance)] = { ...times[metaKey(instance)], failureMessage: text.slice(0, 1000) }
     this.set("times", times)
   }
   /** The snapshot is saved after the verdict, so the producer is usually Finished by then, not Attempting. */
@@ -1004,6 +1012,10 @@ export class Run extends DurableObject<Env> {
 
   /** Reports an attempt's verdict with optional timing and resource stats. */
   async reported(attempt: string, report: JobReport, timing?: AttemptTiming): Promise<void> {
+    if (report.status !== "success" && report.failure?.message !== undefined) {
+      const entry = this.entryOf(attempt)
+      if (entry !== undefined) this.noteFailure(entry.key, report.failure.message)
+    }
     if (timing !== undefined) {
       this.set(`timing:${attempt}`, timing)
       const e = this.entryOf(attempt)
@@ -1240,6 +1252,7 @@ export class Run extends DurableObject<Env> {
       return {
         job: e.key.job as string, name: e.key.key === "" ? name : `${name} (${e.key.key})`, key: e.key.key, status: status as string,
         ...(t.reason === undefined || s._tag === "Finished" && s.status === "success" ? {} : { reason: t.reason }),
+        ...(t.failureMessage === undefined || s._tag === "Finished" && s.status === "success" ? {} : { failureMessage: t.failureMessage }),
         ...(s._tag === "Finished" && s.reusedFrom !== undefined ? { reusedFrom: s.reusedFrom } : {}),
         ...(s._tag === "Unknown" || s._tag === "AwaitingApproval" ? { since: s.since } : {}), needs: (job?.needs ?? []) as ReadonlyArray<string>,
         ...(attempt === undefined ? {} : { attempt: attempt as string, attemptNumber: (state?.extra.instances[metaKey(e.key)]?.nextAttempt ?? 2) - 1 }),
@@ -1336,17 +1349,26 @@ export class Run extends DurableObject<Env> {
     let again = false
     try {
       const v = await this.view()
+      const plan = await this.plan()
+      const pipeline = plan.pipelines.find((p) => p.name === this.spec.pipeline)
       const done = ["success", "failure", "cancelled", "rejected"].includes(v.run.status)
-      if (this.get("state") !== undefined) await this.postDeployments(await this.plan()).catch((e: unknown) => { console.error("deployment status", message(e)); again = true })
+      if (this.get("state") !== undefined) await this.postDeployments(plan).catch((e: unknown) => { console.error("deployment status", message(e)); again = true })
       const listed = this.hub().runChanged(v.run.id, v.run as unknown as Schema.Json, done)
       const checkId = this.get<number>("checkId")
       const mark: Record<string, string> = { success: "passed", failure: "failed", cancelled: "cancelled", skipped: "skipped", running: "running", unknown: "unknown: needs a person", approval: "needs approval" }
       const secs = (j: (typeof v.jobs)[number]) => (j.startedAt !== undefined && j.finishedAt !== undefined ? `${((j.finishedAt - j.startedAt) / 1000).toFixed(1)} s` : "")
       const rows = v.jobs.map((j) => `| ${j.name.replaceAll("|", "\\|")} | ${mark[j.status] ?? j.status}${j.reusedFrom === undefined ? "" : " (reused)"}${j.reason === undefined || (j.status !== "failure" && j.status !== "approval") ? "" : `: ${j.reason.replaceAll("|", "\\|").replaceAll("\n", " ")}`} | ${secs(j)} |`)
       const failures = done && v.run.status !== "success" ? await this.failureText(v.jobs) : ""
+      const title = done
+        ? v.run.status === "success"
+          ? pipeline?.statusDescriptions?.success ?? "success"
+          : v.run.status === "cancelled"
+            ? "cancelled"
+            : pipeline?.statusDescriptions?.failure ?? "failure"
+        : pipeline?.statusDescriptions?.pending ?? (v.run.status === "waiting" ? "Waiting for approval" : "Running")
       const check = await this.hub().checkRun(this.spec.installation, {
         ...(checkId === undefined ? {} : { id: checkId }),
-        name: `cf-ci / ${this.spec.pipeline}`, headSha: this.spec.sha, externalId: `run:${v.run.id}`,
+        name: pipeline?.statusContext ?? `cf-ci / ${this.spec.pipeline}`, headSha: this.spec.sha, externalId: `run:${v.run.id}`,
         status: done ? "completed" : v.run.status === "queued" ? "queued" : "in_progress",
         ...(done ? { conclusion: v.run.status === "success" ? "success" as const : v.run.status === "cancelled" ? "cancelled" as const : "failure" as const } : {}),
         detailsUrl: `${this.env.PUBLIC_URL}/#/run/${v.run.id}`,
@@ -1355,13 +1377,36 @@ export class Run extends DurableObject<Env> {
           { label: "Cancel", description: "Cancel this run", identifier: "cancel" },
         ],
         output: {
-          title: done ? `${v.run.status}` : v.run.status === "waiting" ? "Waiting for approval" : "Running",
+          title,
           summary: [...(v.problems.length === 0 ? [] : [v.problems.map((p) => `- \`${p.file}:${p.line}\` ${p.message}`).join("\n"), ""]), "| Job | Result | Time |", "| --- | --- | --- |", ...rows].join("\n"),
           ...(failures === "" ? {} : { text: failures }),
           annotations: done ? v.problems.slice(0, 50).map((p) => ({ path: p.file, startLine: Math.max(1, p.line), endLine: Math.max(1, p.line), level: "failure" as const, message: p.message })) : [],
         },
       })
-      this.set("checkId", check)
+      if (check > 0) this.set("checkId", check)
+      const finished = new Set(["success", "failure", "cancelled", "skipped"])
+      for (const job of pipeline?.jobs ?? []) {
+        const status = job.commitStatus
+        if (status === undefined) continue
+        const entries = v.jobs.filter((j) => j.job === job.id)
+        if (entries.length === 0 || entries.some((j) => !finished.has(j.status))) continue
+        if (entries.every((j) => j.status === "skipped")) continue
+        const hasFailure = entries.some((j) => j.status === "failure")
+        const hasCancelled = entries.some((j) => j.status === "cancelled")
+        const failure = entries.find((j) => j.status === "failure" && j.failureMessage !== undefined)?.failureMessage
+        const description = hasFailure
+          ? failure ?? status.failureDescription ?? "Failed"
+          : hasCancelled
+            ? status.failureDescription ?? "Cancelled"
+            : status.successDescription ?? "All checks passed"
+        const conclusion = hasFailure ? "failure" as const : hasCancelled ? "cancelled" as const : "success" as const
+        await this.hub().checkRun(this.spec.installation, {
+          name: status.context, headSha: this.spec.sha, externalId: `run:${v.run.id}:${job.id}`,
+          status: "completed", conclusion,
+          detailsUrl: `${this.env.PUBLIC_URL}/#/run/${v.run.id}`,
+          output: { title: description, summary: description },
+        })
+      }
       this.set("publishedAt", Date.now())
       await listed
       this.notifyRun(v)

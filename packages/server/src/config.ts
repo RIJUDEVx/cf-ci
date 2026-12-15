@@ -42,9 +42,11 @@ export interface Env {
   /** Dynamic Workers for `Job.compute`, started by a Run and given no bindings. */
   readonly LOADER: ComputeLoader
   readonly PUBLIC_URL: string
-  readonly GITHUB_APP_ID: string
-  readonly GITHUB_APP_KEY: string
-  readonly GITHUB_WEBHOOK_SECRET: string
+  /** Personal access token when running without a GitHub App installation. */
+  readonly GITHUB_TOKEN?: string
+  readonly GITHUB_APP_ID?: string
+  readonly GITHUB_APP_KEY?: string
+  readonly GITHUB_WEBHOOK_SECRET?: string
   readonly SIGNING_KEY: string
   readonly OPERATOR_TOKEN: string
   /** 32 random bytes, base64. Losing it loses every stored secret. */

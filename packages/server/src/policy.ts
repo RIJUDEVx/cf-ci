@@ -14,11 +14,20 @@ export const scopeOf = (_ref: string): string => "members"
 /** Debian apt repositories; Egress treats these as read-only (GET/HEAD) over http: and https:. */
 export const APT_HOSTS: ReadonlyArray<string> = ["deb.debian.org", "security.debian.org"]
 
+/**
+ * Public browser/tool download hosts (Playwright's CDN, its redirect targets and
+ * fallbacks); Egress treats these as read-only (GET/HEAD).
+ */
+export const DOWNLOAD_HOSTS: ReadonlyArray<string> = [
+  "cdn.playwright.dev", "storage.googleapis.com", "playwright.download.prss.microsoft.com",
+  "playwright.azureedge.net", "playwright-akamai.azureedge.net", "playwright-verizon.azureedge.net",
+]
+
 /** What non-protected code may reach: places that hand out packages. It cannot send a build's data anywhere else. */
 export const REGISTRIES: ReadonlyArray<string> = [
   "registry.npmjs.org", "registry.yarnpkg.com", "pypi.org", "files.pythonhosted.org",
   "proxy.golang.org", "sum.golang.org", "index.crates.io", "static.crates.io",
-  "rubygems.org", "nodejs.org", ...APT_HOSTS,
+  "rubygems.org", "nodejs.org", ...APT_HOSTS, ...DOWNLOAD_HOSTS,
 ]
 /** Where untrusted code may have a service image pulled from: a registry of its own would be told what is asked of it. */
 const IMAGE_REGISTRIES = ["docker.io", "ghcr.io", "quay.io", "public.ecr.aws", "mcr.microsoft.com", "gcr.io", "registry.k8s.io"]

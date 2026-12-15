@@ -514,6 +514,12 @@ interface JobBase {
   readonly workspaceInMemory?: boolean
   readonly tmpInMemory?: boolean
   readonly previewPort?: number
+  /** Publish a commit status for this job's final state under `context`. */
+  readonly commitStatus?: {
+    readonly context: string
+    readonly successDescription?: string
+    readonly failureDescription?: string
+  }
   readonly timeout?: Duration.Input
   readonly remoteCache?: ReadonlyArray<"turbo">
   readonly cache?: "read-write" | "read" | "write" | "none"
@@ -766,6 +772,7 @@ interface AssembledParts {
   readonly workspaceInMemory: boolean
   readonly tmpInMemory: boolean | undefined
   readonly previewPort: number | undefined
+  readonly commitStatus: PlanJobType["commitStatus"]
   readonly timeoutMillis: number
   readonly steps: Array<PlanStepType>
   readonly matrix: PlanJobType["matrix"]
@@ -861,6 +868,7 @@ const collectParts = (
       workspaceInMemory: base.workspaceInMemory ?? false,
       tmpInMemory: base.tmpInMemory,
       previewPort: base.previewPort,
+      commitStatus: base.commitStatus,
       timeoutMillis,
       steps: opts.steps,
       matrix: opts.matrix === undefined
@@ -1036,6 +1044,7 @@ export const Job: {
         ...(parts.tmpInMemory !== undefined ? { tmpInMemory: parts.tmpInMemory } : {}),
         ...(holdOnFailureMillis !== undefined ? { holdOnFailureMillis } : {}),
         ...(parts.previewPort !== undefined ? { previewPort: parts.previewPort } : {}),
+        ...(parts.commitStatus !== undefined ? { commitStatus: parts.commitStatus } : {}),
         timeoutMillis: parts.timeoutMillis,
         steps: mainSteps,
         source,
@@ -1099,6 +1108,7 @@ export const Job: {
         ...(parts.workspaceInMemory ? { workspaceInMemory: true } : {}),
         ...(parts.tmpInMemory !== undefined ? { tmpInMemory: parts.tmpInMemory } : {}),
         ...(parts.previewPort !== undefined ? { previewPort: parts.previewPort } : {}),
+        ...(parts.commitStatus !== undefined ? { commitStatus: parts.commitStatus } : {}),
         timeoutMillis: parts.timeoutMillis,
         steps: mainSteps,
         source,
@@ -1117,6 +1127,7 @@ export const Job: {
       readonly when?: Expr<boolean>
       readonly network?: NetworkSpec
       readonly github?: PlanJobType["github"]
+      readonly commitStatus?: JobOptions["commitStatus"]
       readonly timeout?: Duration.Input
       readonly execute: (input: { readonly [K in keyof I]: ValueOf<I[K]> }) => Effect.Effect<S["Type"], E["Type"], ComputeServices>
     },
@@ -1161,6 +1172,7 @@ export const Job: {
         github: { ...(options.github ?? {}) },
         privileged: false,
         continueOnError: false,
+        ...(options.commitStatus !== undefined ? { commitStatus: options.commitStatus } : {}),
         timeoutMillis,
         steps: [{ _tag: "Program", id: stepId, input, success, when: trueNode }],
         source,
@@ -1271,6 +1283,7 @@ export const Job: {
         ...(parts.tmpInMemory !== undefined ? { tmpInMemory: parts.tmpInMemory } : {}),
         ...(holdOnFailureMillis !== undefined ? { holdOnFailureMillis } : {}),
         ...(parts.previewPort !== undefined ? { previewPort: parts.previewPort } : {}),
+        ...(parts.commitStatus !== undefined ? { commitStatus: parts.commitStatus } : {}),
         timeoutMillis: parts.timeoutMillis,
         steps: mainSteps,
         source,
@@ -1422,6 +1435,12 @@ export interface Pipeline {
 interface PipelineOptions {
   readonly on: ReadonlyArray<PlanTriggerType>
   readonly checks?: "pipeline" | "job"
+  readonly statusContext?: string
+  readonly statusDescriptions?: {
+    readonly pending?: string
+    readonly success?: string
+    readonly failure?: string
+  }
   readonly whenNothingRuns?: "fail" | "pass"
   readonly concurrency?: {
     readonly group: (e: Event) => Expr<string>
@@ -1555,6 +1574,8 @@ const describePipeline = (
         }
         : {}),
       checks: pipeline.options.checks ?? "pipeline",
+      ...(pipeline.options.statusContext !== undefined ? { statusContext: pipeline.options.statusContext } : {}),
+      ...(pipeline.options.statusDescriptions !== undefined ? { statusDescriptions: pipeline.options.statusDescriptions } : {}),
       whenNothingRuns: pipeline.options.whenNothingRuns ?? "fail",
       jobs,
     }

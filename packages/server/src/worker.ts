@@ -14,7 +14,7 @@ import { bounded, message, parseToken, sameText } from "./util.ts"
 import { ociRoute } from "./oci.ts"
 import { normalizedRepo, parseRef } from "@cf-ci/plan"
 import { hookRoute } from "./hooks.ts"
-import { APT_HOSTS, IMAGE_PULL_HOSTS } from "./policy.ts"
+import { APT_HOSTS, DOWNLOAD_HOSTS, IMAGE_PULL_HOSTS } from "./policy.ts"
 import { jwksDocument, openidConfiguration, type OidcPublicJwk } from "./oidc.ts"
 
 interface OidcJwksHubStub {
@@ -188,7 +188,7 @@ export const egressDecision = (
   if (url.protocol !== "https:" && !(isApt && url.protocol === "http:")) {
     return { allow: false, reason: `cf-ci: ${url.hostname} is not allowed for this job` }
   }
-  if (isApt && method !== "GET" && method !== "HEAD") {
+  if ((isApt || listed(DOWNLOAD_HOSTS, url.hostname)) && method !== "GET" && method !== "HEAD") {
     return { allow: false, reason: `cf-ci: ${url.hostname} allows only GET and HEAD: package registries are read-only through this gateway` }
   }
   if (props.imageWrites !== true && listed(IMAGE_PULL_HOSTS, url.hostname) && method !== "GET" && method !== "HEAD") {
@@ -282,9 +282,11 @@ export const handler = {
 }
 
 const webhook = async (request: Request, env: Env): Promise<Response> => {
+  const secret = env.GITHUB_WEBHOOK_SECRET?.trim() ?? ""
+  if (secret === "") return text(503, "github webhook secret is not configured")
   const body = await bounded(request, MAX_DELIVERY)
   if (body === undefined) return text(413, "too large")
-  const exit = await Effect.runPromiseExit(acceptDelivery(Redacted.make(env.GITHUB_WEBHOOK_SECRET), request.headers, body))
+  const exit = await Effect.runPromiseExit(acceptDelivery(Redacted.make(secret), request.headers, body))
   if (Exit.isFailure(exit)) return text(400, "delivery refused")
   const d = exit.value
   if (d._tag === "Ignored" || d.repository === undefined) return text(202, "ignored")

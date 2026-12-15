@@ -12,7 +12,7 @@ import type { AdmissionRequest, PlanJob } from "@cf-ci/plan"
 import * as Effect from "effect/Effect"
 import * as Option from "effect/Option"
 import { describe, expect, it } from "vitest"
-import { APT_HOSTS, Policy, REGISTRIES, scopeOf, writeScopeOf } from "../src/policy.ts"
+import { APT_HOSTS, DOWNLOAD_HOSTS, Policy, REGISTRIES, scopeOf, writeScopeOf } from "../src/policy.ts"
 
 const yes = { _tag: "Literal" as const, value: true }
 const restartable = { _tag: "Restartable" as const, infrastructureRetries: 2, failureRetries: 0, retryTags: [], backoffMillis: 0 }
@@ -189,6 +189,17 @@ describe("Debian apt hosts in REGISTRIES", () => {
     const asked = await networkOf(job({ network: { _tag: "Hosts", hosts: ["deb.debian.org", "evil.example.com"] } }), "fork", "fork")
     expect(asked).toEqual({ _tag: "Hosts", hosts: ["deb.debian.org"] })
     expect(await networkOf(job({ network: { _tag: "None" } }), "member", "member")).toEqual({ _tag: "None" })
+  })
+})
+
+describe("download hosts in REGISTRIES", () => {
+  it("includes browser download hosts in member Open networks", async () => {
+    expect(DOWNLOAD_HOSTS).toContain("cdn.playwright.dev")
+    expect(DOWNLOAD_HOSTS).toContain("storage.googleapis.com")
+    for (const h of DOWNLOAD_HOSTS) expect(REGISTRIES).toContain(h)
+    const open = await networkOf(job({ network: { _tag: "Open" } }), "member", "member")
+    if (open._tag !== "Hosts") throw new Error("Open was not narrowed")
+    for (const h of DOWNLOAD_HOSTS) expect(open.hosts).toContain(h)
   })
 })
 

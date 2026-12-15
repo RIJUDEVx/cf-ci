@@ -7,7 +7,7 @@ vi.mock("cloudflare:workers", () => ({
 
 import { asBucket } from "@cf-ci/blobs"
 import { ociRoute, clearTokenCache } from "../src/oci.ts"
-import { APT_HOSTS, IMAGE_PULL_HOSTS } from "../src/policy.ts"
+import { APT_HOSTS, DOWNLOAD_HOSTS, IMAGE_PULL_HOSTS } from "../src/policy.ts"
 import type { Env } from "../src/config.ts"
 import { egressDecision, handler, sandboxRoutes, signPreviewToken, verifyPreviewToken } from "../src/worker.ts"
 
@@ -45,6 +45,20 @@ describe("egressDecision", () => {
             reason: `cf-ci: ${host} allows only GET and HEAD: package registries are read-only through this gateway`,
           })
         }
+      }
+    }
+  })
+
+  it("allows only GET/HEAD for DOWNLOAD_HOSTS when listed", () => {
+    for (const host of DOWNLOAD_HOSTS) {
+      for (const method of ["GET", "HEAD"] as const) {
+        expect(egressDecision(new URL(`https://${host}/builds/archive.zip`), method, { hosts: DOWNLOAD_HOSTS })).toEqual({ allow: true })
+      }
+      for (const method of ["POST", "PUT", "DELETE", "PATCH"] as const) {
+        expect(egressDecision(new URL(`https://${host}/upload`), method, { hosts: DOWNLOAD_HOSTS })).toEqual({
+          allow: false,
+          reason: `cf-ci: ${host} allows only GET and HEAD: package registries are read-only through this gateway`,
+        })
       }
     }
   })

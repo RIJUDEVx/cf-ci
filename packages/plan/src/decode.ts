@@ -459,6 +459,9 @@ export const decodePlan = (bytes: Uint8Array): Effect.Effect<{ readonly plan: Pl
     }
 
     for (const pipeline of plan.pipelines) {
+      if (pipeline.statusContext !== undefined && pipeline.statusContext.trim() === "") {
+        at("plan", 0, `pipeline "${pipeline.name}" has an empty statusContext`)
+      }
       // Pipeline-level concurrency expression: no job context, so no Output/Status/Element.
       if (pipeline.concurrency !== undefined) {
         const scan = scanExpr(pipeline.concurrency.group)
@@ -505,6 +508,7 @@ export const decodePlan = (bytes: Uint8Array): Effect.Effect<{ readonly plan: Pl
       }
 
       const inputNames = pipelineInputNames(pipeline.inputs)
+      const statusContexts = new Set<string>()
 
       for (const job of pipeline.jobs) {
         if (!jobsById.has(job.id)) continue
@@ -513,6 +517,13 @@ export const decodePlan = (bytes: Uint8Array): Effect.Effect<{ readonly plan: Pl
         const ancestors = ancestorsOf(job.id)
 
         if (job.steps.length === 0) at(file, line, `job "${job.id}" has no steps`)
+        if (job.commitStatus !== undefined) {
+          const context = job.commitStatus.context
+          if (context.trim() === "") at(file, line, `job "${job.id}" has an empty commitStatus context`)
+          else if (context === pipeline.statusContext) at(file, line, `job "${job.id}" commitStatus context "${context}" collides with the pipeline statusContext`)
+          else if (statusContexts.has(context)) at(file, line, `job "${job.id}" has duplicate commitStatus context "${context}"`)
+          else statusContexts.add(context)
+        }
         if (job.timeoutMillis < 1) at(file, line, `job "${job.id}" has timeoutMillis ${job.timeoutMillis}, must be >= 1`)
         if (job.holdOnFailureMillis !== undefined) {
           if (!Number.isInteger(job.holdOnFailureMillis) || job.holdOnFailureMillis < 0 || job.holdOnFailureMillis > 3_600_000) {

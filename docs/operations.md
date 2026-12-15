@@ -33,13 +33,27 @@ All Durable Objects in an install share one `locationHint` configured in `deploy
    pnpm install && pnpm build
    ```
 
-2. Create and install the GitHub App:
+2. Configure GitHub authentication (either a GitHub App or a personal access token):
 
-   ```bash
-   node deploy/create-app.mjs https://ci.example.com my-cf-ci
-   ```
+   - **Option A — GitHub App**:
 
-   Add `[org]` after the app name to create the app under an organization. Add `--deployments` if this install runs `Job.once` with GitHub Environments and Deployments. Follow the local browser prompt on `http://localhost:8976`, then install the created App on the repositories you want to build. Credentials are written to `.secrets/app.env` (mode `600`).
+     ```bash
+     node deploy/create-app.mjs https://ci.example.com my-cf-ci
+     ```
+
+     Add `[org]` after the app name to create the app under an organization. Add `--deployments` if this install runs `Job.once` with GitHub Environments and Deployments. Follow the local browser prompt on `http://localhost:8976`, then install the created App on the repositories you want to build. Credentials are written to `.secrets/app.env` (mode `600`).
+
+   - **Option B — Personal Access Token (no GitHub App installation)**:
+
+     Create a PAT (`GITHUB_TOKEN`) with `Contents: Read` (plus `Pull requests: Read` for PRs, `Commit statuses: Write` to post commit statuses back to GitHub, and `Contents: Write` / `Deployments: Write` / `Environments: Read` / `Actions: Read` if your pipelines push tags or deploy environments). Export it or store it in `.secrets/token.env` (mode `600`):
+
+     ```bash
+     export GITHUB_TOKEN=github_pat_...
+     # Optional: only needed if you configure a GitHub repository webhook at https://ci.example.com/github
+     export GITHUB_WEBHOOK_SECRET=...
+     ```
+
+     Without `GITHUB_WEBHOOK_SECRET`, you can still start runs via `cf-ci run` / `cf-ci dispatch`, custom `/hooks/...` webhooks, and cron schedules. In token mode, `cf-ci` posts GitHub Commit Statuses (`POST /repos/{owner}/{repo}/statuses/{sha}`) instead of Check Runs (and skips status writes cleanly if the PAT is read-only). For multi-developer team setup, fork PR approvals, and branch-protection notes, see [docs/team-setup.md](team-setup.md).
 
 3. Export the public URL and repository allow-list:
 
@@ -60,7 +74,7 @@ All Durable Objects in an install share one `locationHint` configured in `deploy
    CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN_FILE=... deploy/al.sh deploy --stage dev --yes
    ```
 
-   `deploy/al.sh` reads `.secrets/app.env` (generating `.secrets/placeholder.env` if absent and `CF_CI_VAULT_KEK` if missing) and runs Alchemy non-interactively.
+   `deploy/al.sh` reads `.secrets/app.env` (or `.secrets/placeholder.env` plus optional `.secrets/token.env` when running without a GitHub App, generating `CF_CI_VAULT_KEK` if missing) and runs Alchemy non-interactively.
 
 5. Warm the toolchain snapshots before the first run, repeating until every size returns `true`:
 
@@ -85,9 +99,10 @@ Configured via `deploy/alchemy.run.ts`, `deploy/al.sh`, and `packages/server/src
 | `TOOLCHAIN_KEEP_DOCS` | `TOOLCHAIN_KEEP_DOCS` | Optional `"1"` / `"true"` to keep Debian docs and manpages in the toolchain snapshot (changes the toolchain digest). |
 | `NOTIFY_WEBHOOKS` | `NOTIFY_WEBHOOKS` | Optional JSON array of notification targets (`{ url, secret?, events?, repositories? }`) signed with `x-cf-ci-signature-256` and `x-cf-ci-timestamp`. |
 | `CF_CI_CACHE_LIMIT_GB` | `CACHE_LIMIT_GB` | Optional per-repository cap in gigabytes across file caches and Turborepo objects (default `10`). Note: `deploy/alchemy.run.ts` does not pass `CACHE_LIMIT_GB` into Worker `env` by default. |
-| `GITHUB_APP_ID` | `GITHUB_APP_ID` | GitHub App numeric ID. |
-| `GITHUB_APP_KEY_B64` / `GITHUB_APP_KEY` | `GITHUB_APP_KEY` | GitHub App private key PEM (`deploy/al.sh` base64-decodes `GITHUB_APP_KEY_B64` into `GITHUB_APP_KEY`). |
-| `GITHUB_WEBHOOK_SECRET` | `GITHUB_WEBHOOK_SECRET` | Secret used to verify `POST /github` webhook signatures. |
+| `GITHUB_TOKEN` | `GITHUB_TOKEN` | Personal access token used when running without a GitHub App installation. |
+| `GITHUB_APP_ID` | `GITHUB_APP_ID` | GitHub App numeric ID (optional when using `GITHUB_TOKEN`). |
+| `GITHUB_APP_KEY_B64` / `GITHUB_APP_KEY` | `GITHUB_APP_KEY` | GitHub App private key PEM (`deploy/al.sh` base64-decodes `GITHUB_APP_KEY_B64` into `GITHUB_APP_KEY`; optional when using `GITHUB_TOKEN`). |
+| `GITHUB_WEBHOOK_SECRET` | `GITHUB_WEBHOOK_SECRET` | Secret used to verify `POST /github` webhook signatures (App or repository webhooks; optional if using CLI/hooks/schedules only). |
 | `CF_CI_SIGNING_KEY` | `SIGNING_KEY` | HMAC key for presigned `/blob` URLs, Turborepo cache tokens, and `/hooks/*` secrets. |
 | `CF_CI_OPERATOR_TOKEN` | `OPERATOR_TOKEN` | Bearer token for `/api/*` and the console (must be at least 20 characters). |
 | `CF_CI_VAULT_KEK` | `VAULT_KEK` | 32 random bytes, base64-encoded. Wraps per-environment Vault data keys. Losing it makes stored Vault secrets unreadable. |

@@ -48,6 +48,11 @@ describe("verifyWebhook", () => {
     expect(await failureTag(verifyWebhook(SECRET, headersWith("sha256=zz"), body))).toBe("WebhookSignatureInvalid")
   })
 
+  it("refuses an empty webhook secret instead of accepting or crashing", async () => {
+    const sig = await sign("whsec_test", body)
+    expect(await failureTag(verifyWebhook(Redacted.make(""), headersWith(sig), body))).toBe("WebhookSignatureInvalid")
+  })
+
   // The security property: a body that fails the signature must never reach the decoder.
   it("rejects an unsigned body before it is parsed", async () => {
     const notJson = encoder.encode("{ not json")

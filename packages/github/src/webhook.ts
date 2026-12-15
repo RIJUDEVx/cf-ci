@@ -28,6 +28,8 @@ export const verifyWebhook = (
   body: Uint8Array,
 ): Effect.Effect<void, WebhookSignatureMissing | WebhookSignatureInvalid> =>
   Effect.gen(function*() {
+    const rawSecret = Redacted.value(secret)
+    if (rawSecret === "") return yield* new WebhookSignatureInvalid({ reason: "webhook secret is empty" })
     const header = headers.get(SIGNATURE_HEADER)
     if (header === null) return yield* new WebhookSignatureMissing({})
     const match = HEX_SIGNATURE.exec(header)
@@ -37,7 +39,7 @@ export const verifyWebhook = (
       try: async () => {
         const key = await crypto.subtle.importKey(
           "raw",
-          encoder.encode(Redacted.value(secret)),
+          encoder.encode(rawSecret),
           { name: "HMAC", hash: "SHA-256" },
           false,
           ["verify"],

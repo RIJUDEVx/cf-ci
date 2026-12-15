@@ -65,7 +65,9 @@ Fast to start and to fetch, slow per CPU core and on disk writes (Cloudflare's l
 ## Install
 
 1. `pnpm install && pnpm build`
-2. `node deploy/create-app.mjs https://ci.example.com my-cf-ci [org] [--deployments]`, then install the App on the repositories you want.
+2. Choose GitHub auth:
+   - **GitHub App**: `node deploy/create-app.mjs https://ci.example.com my-cf-ci [org] [--deployments]`, then install the App on the repositories you want.
+   - **Personal access token (no GitHub App)**: `export GITHUB_TOKEN=github_pat_...` (or save `GITHUB_TOKEN=...` in `.secrets/token.env`). Optionally add a repository webhook pointing to `https://ci.example.com/github` with `GITHUB_WEBHOOK_SECRET`.
 3. `export CF_CI_PUBLIC_URL=https://ci.example.com CF_CI_REPOSITORIES=owner/repo` (for Docker in jobs, also `export CF_CI_TOOLCHAIN_APT=docker.io,docker-cli,docker-buildx,iptables`).
 4. `CLOUDFLARE_ACCOUNT_ID=... CLOUDFLARE_API_TOKEN_FILE=... deploy/al.sh deploy --stage dev --yes`
 5. `deploy/api.sh "/api/warm?size=standard-2&size=standard-3&size=standard-4" -X POST` until every size returns `true`.
@@ -76,6 +78,7 @@ See [docs/operations.md](docs/operations.md) for configuration, API endpoints, a
 
 - [docs/pipelines.md](docs/pipelines.md) — writing pipelines
 - [docs/operations.md](docs/operations.md) — running an install
+- [docs/team-setup.md](docs/team-setup.md) — multi-developer repo setup without a GitHub App
 - [docs/architecture.md](docs/architecture.md) — how it works, for contributors
 - [docs/roadmap.md](docs/roadmap.md) — roadmap
 - [docs/features/](docs/features/) — cf-ci's features by name: machines, fan-out, warm starts, caches, disks, test splitting, CLI and observability

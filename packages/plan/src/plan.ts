@@ -106,6 +106,12 @@ export const PlanJob = Schema.Struct({
   tmpInMemory: Schema.optionalKey(Schema.Boolean),
   holdOnFailureMillis: Schema.optionalKey(Schema.Int),
   previewPort: Schema.optionalKey(Schema.Int),
+  /** Publish a commit status for this job's final state under `context`. */
+  commitStatus: Schema.optionalKey(Schema.Struct({
+    context: Schema.String,
+    successDescription: Schema.optionalKey(Schema.String),
+    failureDescription: Schema.optionalKey(Schema.String),
+  })),
   timeoutMillis: Schema.Int,
   steps: Schema.Array(PlanStep),
   source: Schema.Struct({ file: Schema.String, line: Schema.Int }), // for annotations
@@ -134,6 +140,14 @@ export const PlanPipeline = Schema.Struct({
   concurrency: Schema.optionalKey(Schema.Struct({ group: PlanExpr, whenBusy: Schema.Literals(["queue", "replace-queued", "cancel-running"]) })),
   /** "job": every job is its own check run, created before a machine starts. The pipeline check always exists. */
   checks: Schema.Literals(["pipeline", "job"]),
+  /** Commit status context for the run verdict. Default: `cf-ci / <name>`. */
+  statusContext: Schema.optionalKey(Schema.String),
+  /** Commit status descriptions for the run verdict. */
+  statusDescriptions: Schema.optionalKey(Schema.Struct({
+    pending: Schema.optionalKey(Schema.String),
+    success: Schema.optionalKey(Schema.String),
+    failure: Schema.optionalKey(Schema.String),
+  })),
   /** Verdict when every job was skipped. Default "fail": nothing having run is not a pass. */
   whenNothingRuns: Schema.Literals(["fail", "pass"]),
   jobs: Schema.Array(PlanJob),

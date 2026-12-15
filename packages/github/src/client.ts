@@ -8,7 +8,7 @@ import * as Semaphore from "effect/Semaphore"
 import * as HttpClient from "effect/http/HttpClient"
 import * as HttpClientRequest from "effect/http/HttpClientRequest"
 import * as HttpClientResponse from "effect/http/HttpClientResponse"
-import { type AppKeyInvalid, signAppJwt } from "./app.ts"
+import { AppKeyInvalid, signAppJwt } from "./app.ts"
 import {
   BranchPoliciesReply,
   CustomRulesReply,
@@ -130,15 +130,49 @@ export interface CheckRunInput {
   }
 }
 
-export interface GitHubConfig {
-  readonly appId: string
-  readonly privateKey: Redacted.Redacted<string>
-  /** Defaults to https://api.github.com. Only this origin ever receives a token. */
-  readonly apiBase?: string
+export interface CommitStatusInput {
+  readonly sha: string
+  readonly state: "error" | "failure" | "pending" | "success"
+  readonly context: string
+  readonly description?: string
+  readonly targetUrl?: string
 }
+
+export type GitHubConfig =
+  | {
+    readonly appId: string
+    readonly privateKey: Redacted.Redacted<string>
+    /** Defaults to https://api.github.com. Only this origin ever receives a token. */
+    readonly apiBase?: string
+  }
+  | {
+    /** Personal access token (PAT) used when no GitHub App is installed. */
+    readonly token: Redacted.Redacted<string>
+    /** Defaults to https://api.github.com. Only this origin ever receives a token. */
+    readonly apiBase?: string
+  }
 
 export const ANNOTATIONS_PER_REQUEST = 50
 export const OUTPUT_TEXT_LIMIT_BYTES = 65535
+export const STATUS_DESCRIPTION_MAX = 140
+
+/** Converts a check run payload to a GitHub commit status for PAT mode (where `/check-runs` is unavailable). */
+export const toCommitStatus = (input: CheckRunInput): CommitStatusInput => {
+  const state: CommitStatusInput["state"] =
+    input.status !== "completed" ? "pending"
+    : input.conclusion === "success" || input.conclusion === "neutral" || input.conclusion === "skipped" ? "success"
+    : input.conclusion === "cancelled" ? "error"
+    : "failure"
+  const rawDescription = input.output?.title?.trim() || (input.status === "completed" ? (input.conclusion ?? "completed") : input.status)
+  const description = rawDescription.slice(0, STATUS_DESCRIPTION_MAX)
+  return {
+    sha: input.headSha,
+    state,
+    context: input.name,
+    ...(description === "" ? {} : { description }),
+    ...(input.detailsUrl === undefined || input.detailsUrl === "" ? {} : { targetUrl: input.detailsUrl }),
+  }
+}
 const PR_FILES_PER_PAGE = 100
 const PR_FILES_MAX_PAGES = 30 // 3000 files, GitHub's cap
 const COMPARE_FILE_CAP = 300
@@ -265,6 +299,8 @@ export interface GitHubShape {
   readonly installationToken: (scope: TokenScope) => Effect.Effect<Redacted.Redacted<string>, GitHubError>
   /** Creates the check run, or updates the one with the same `externalId` on this commit. Annotations are appended by GitHub, so they are sent once per check run. */
   readonly ensureCheckRun: (repo: RepoRef, input: CheckRunInput) => Effect.Effect<{ readonly id: number }, GitHubError>
+  /** Posts a commit status (`POST /repos/{owner}/{repo}/statuses/{sha}`). Used when authenticating with a PAT instead of a GitHub App. */
+  readonly createCommitStatus: (repo: RepoRef, input: CommitStatusInput) => Effect.Effect<void, GitHubError>
   readonly getTree: (repo: RepoRef, commit: string) => Effect.Effect<TreeListing, GitHubError>
   /** Paths changed from `base` to `head`, both sides of renames. `truncated` at the 300-file cap. */
   readonly compareFiles: (repo: RepoRef, base: string, head: string) => Effect.Effect<ChangedListing, GitHubError>
@@ -401,10 +437,15 @@ export const layer = (config: GitHubConfig): Layer.Layer<GitHubClient, never, Ht
     Effect.gen(function*() {
       const http = yield* HttpClient.HttpClient
       const api = config.apiBase ?? "https://api.github.com"
+      const staticToken = "token" in config ? config.token : undefined
 
       const appJwt = Effect.gen(function*() {
+        if (staticToken !== undefined) {
+          return yield* new AppKeyInvalid({ reason: "GitHub App credentials are not configured" })
+        }
+        const appConfig = config as { readonly appId: string; readonly privateKey: Redacted.Redacted<string> }
         const now = yield* Clock.currentTimeMillis
-        const jwt = yield* signAppJwt({ appId: config.appId, privateKey: config.privateKey, nowSeconds: Math.floor(now / 1000) })
+        const jwt = yield* signAppJwt({ appId: appConfig.appId, privateKey: appConfig.privateKey, nowSeconds: Math.floor(now / 1000) })
         return Redacted.make(jwt)
       })
 
@@ -480,6 +521,12 @@ export const layer = (config: GitHubConfig): Layer.Layer<GitHubClient, never, Ht
           }
           for (const name of scope.repositories) {
             if (!NAME.test(name)) return yield* new ScopeInvalid({ reason: "repository name has invalid characters" })
+          }
+          if (staticToken !== undefined) {
+            if (Redacted.value(staticToken).trim() === "") {
+              return yield* new ScopeInvalid({ reason: "GitHub token is empty" })
+            }
+            return staticToken
           }
           const key = JSON.stringify([
             scope.installationId,
@@ -601,6 +648,24 @@ export const layer = (config: GitHubConfig): Layer.Layer<GitHubClient, never, Ht
             yield* send(batchReq, batchPath, false)
           }
           return { id }
+        })
+
+      const createCommitStatus = (repo: RepoRef, input: CommitStatusInput): Effect.Effect<void, GitHubError> =>
+        Effect.gen(function*() {
+          yield* checkRepo(repo)
+          const token = yield* tokenFor(repo, { statuses: "write" })
+          const path = `${repoPath(repo)}/statuses/${yield* segments(input.sha)}`
+          const description = input.description === undefined ? undefined : input.description.slice(0, STATUS_DESCRIPTION_MAX)
+          const req = yield* build("POST", path, token, {
+            body: {
+              state: input.state,
+              context: input.context,
+              ...(description === undefined || description === "" ? {} : { description }),
+              ...(input.targetUrl === undefined || input.targetUrl === "" ? {} : { target_url: input.targetUrl }),
+            },
+          })
+          // Not retried: commit statuses append; a repeated POST duplicates the history entry.
+          yield* send(req, path, false)
         })
 
       const getTree = (repo: RepoRef, commit: string): Effect.Effect<TreeListing, GitHubError> =>
@@ -937,6 +1002,7 @@ export const layer = (config: GitHubConfig): Layer.Layer<GitHubClient, never, Ht
       return GitHubClient.of({
         installationToken,
         ensureCheckRun,
+        createCommitStatus,
         getTree,
         compareFiles,
         contains,

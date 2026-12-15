@@ -13,7 +13,7 @@ import { ensureAuditSchema, queryAudit, recordAudit as writeAudit, type AuditEnt
 import type { EnvironmentFacts } from "./deploy.ts"
 import { cacheLimitBytes, config, type Env, type Provenance } from "./config.ts"
 import { files as planFiles, type FileFacts } from "./facts.ts"
-import { makeGitHub, repoRef } from "./github.ts"
+import { isTokenMode, makeGitHub, makeStatusPoster, repoRef } from "./github.ts"
 import { hookSecret } from "./hooks.ts"
 import { validateInputs } from "./inputs.ts"
 import { confirm, earlyAllowed, factsDigestInput, pullRequestRow, pullRequestRunId, pullRequestRunKey, standIn, synthesize, type EarlyConfirmation, type PullRequestRow } from "./intent.ts"
@@ -536,6 +536,10 @@ export class Hub extends DurableObject<Env> {
     }
   }
   private readonly github = makeGitHub(this.env)
+  private readonly postCommitStatus = makeStatusPoster(this.github)
+  private get tokenMode(): boolean { return isTokenMode(this.env) }
+  private installationFor(eventInstallation?: number): number | undefined { return eventInstallation ?? (this.tokenMode ? 0 : undefined) }
+  private storedInstallation(): number | undefined { return this.ctx.storage.kv.get<number>("installation") ?? (this.tokenMode ? 0 : undefined) }
   private get sql(): SqlStorage { return this.ctx.storage.sql }
   private get repository(): string { return this.ctx.storage.kv.get<string>("repository") ?? "" }
   private attempt(name: string) { return this.env.ATTEMPT.getByName(name, { locationHint: config().locationHint }) }
@@ -664,8 +668,8 @@ export class Hub extends DurableObject<Env> {
 
   private async handle(id: string, event: DeliveryEvent): Promise<"done" | "waiting"> {
     this.recordRefs(id, event)
-    const installation = event.installationId
-    if (installation !== undefined) this.ctx.storage.kv.put("installation", installation)
+    const installation = this.installationFor(event.installationId)
+    if (event.installationId !== undefined) this.ctx.storage.kv.put("installation", event.installationId)
     if (event.kind === "check_run" && event.action === "rerequested" && event.headSha !== undefined) {
       const last = this.sql.exec<{ id: string }>("select id from run where spec like ? order by at desc limit 1", `%"sha":"${event.headSha}"%`).toArray()[0]
       if (last !== undefined) await this.rerun(last.id, "failed", event.actor.login)
@@ -867,7 +871,8 @@ export class Hub extends DurableObject<Env> {
 
   private async handleDeployment(id: string, event: DeliveryEvent): Promise<"done" | "waiting"> {
     const target = deploymentTarget(event)
-    if (target === undefined || event.headSha === undefined || event.installationId === undefined) return "done"
+    const installation = this.installationFor(event.installationId)
+    if (target === undefined || event.headSha === undefined || installation === undefined) return "done"
     const sha = event.headSha
     const repo = this.repo()
     const [commit, tree, trusted] = await Promise.all([
@@ -879,7 +884,7 @@ export class Hub extends DurableObject<Env> {
     const planKey = await this.planKey(ci.sha, commit.treeSha, tree, provenance)
     const known = this.sql.exec<{ digest: string }>("select digest from plan where key = ?", planKey).toArray()[0]
     if (known === undefined) {
-      await this.evaluate(planKey, id, { repository: this.repository, installation: event.installationId, sha, treeSha: commit.treeSha, ci: ci.sha, provenance, headSha: sha })
+      await this.evaluate(planKey, id, { repository: this.repository, installation, sha, treeSha: commit.treeSha, ci: ci.sha, provenance, headSha: sha })
       return "waiting"
     }
     const plan = await this.plan(known.digest)
@@ -894,7 +899,7 @@ export class Hub extends DurableObject<Env> {
         continue
       }
       await this.enqueue({
-        id: (await sha256(`${this.repository}\n${event.deliveryId}\n${pipeline.name}`)).slice(0, 20), repository: this.repository, installation: event.installationId, plan: known.digest, pipeline: pipeline.name,
+        id: (await sha256(`${this.repository}\n${event.deliveryId}\n${pipeline.name}`)).slice(0, 20), repository: this.repository, installation, plan: known.digest, pipeline: pipeline.name,
         event: { kind: "deployment", sha, ref: event.ref ?? "", actor: event.actor.login, deployment: { id: target.id, environment: target.environment } },
         inputs: inputs.value, sha, ref: event.ref ?? "", title: `${pipeline.name} (${target.environment})`, actor: event.actor.login,
         provenance, definitionSha: sha, facts: planFiles(pipeline, oracle), attemptOf: null, reuseOutputs: {},
@@ -974,7 +979,7 @@ export class Hub extends DurableObject<Env> {
   private async handleManual(deliveryId: string, event: ManualSynthetic): Promise<"done" | "waiting"> {
     const d = this.sql.exec<DispatchRow>("select * from dispatch where id = ?", event.dispatch).toArray()[0]
     if (d === undefined || d.state !== "pending") return "done"
-    const installation = this.ctx.storage.kv.get<number>("installation")
+    const installation = this.storedInstallation()
     if (installation === undefined) {
       await this.refuseDispatch(d, "no GitHub installation is recorded for this repository yet; retry after a push or pull request delivery")
       return "done"
@@ -1009,6 +1014,7 @@ export class Hub extends DurableObject<Env> {
       return "waiting"
     }
     const plan = await this.plan(known.digest)
+    if (resolved.ref === `refs/heads/${defaultBranch()}` && provenance === "protected") await this.refreshSchedules(plan, known.digest)
     const pipeline = plan.pipelines.find((p) => p.name === d.pipeline)
     if (pipeline === undefined) {
       await this.refuseDispatch(d, `no pipeline named ${JSON.stringify(d.pipeline)}`, { installation, sha: resolved.sha })
@@ -1159,16 +1165,25 @@ export class Hub extends DurableObject<Env> {
   }
 
   private async check(event: DeliveryEvent, status: "queued" | "in_progress" | "completed", conclusion: "success" | "failure" | undefined, title: string, summary: string, problems: ReadonlyArray<{ file: string; line: number; message: string }> = []): Promise<void> {
-    if (event.headSha === undefined || event.installationId === undefined) return
-    await this.github((gh) => gh.ensureCheckRun(repoRef(this.repository, event.installationId!), {
-      name: "cf-ci", headSha: event.headSha!, externalId: `plan:${event.headSha}`, status, ...(conclusion === undefined ? {} : { conclusion }),
+    const installation = this.installationFor(event.installationId)
+    if (event.headSha === undefined || installation === undefined) return
+    const input: CheckRunInput = {
+      name: "cf-ci", headSha: event.headSha, externalId: `plan:${event.headSha}`, status, ...(conclusion === undefined ? {} : { conclusion }),
       output: { title, summary, annotations: problems.filter((p) => p.line > 0).slice(0, 50).map((p) => ({ path: p.file, startLine: p.line, endLine: p.line, level: "failure" as const, message: p.message })) },
-    }))
+    }
+    const repo = repoRef(this.repository, installation)
+    if (this.tokenMode) { await this.postCommitStatus(repo, input); return }
+    await this.github((gh) => gh.ensureCheckRun(repo, input))
   }
 
   /** Every GitHub write a run makes goes through here, so one object holds one token for the repository. */
   async checkRun(installation: number, input: CheckRunInput): Promise<number> {
-    return (await this.github((gh) => gh.ensureCheckRun(repoRef(this.repository, installation), input))).id
+    const repo = repoRef(this.repository, installation)
+    if (this.tokenMode) {
+      await this.postCommitStatus(repo, input)
+      return 0
+    }
+    return (await this.github((gh) => gh.ensureCheckRun(repo, input))).id
   }
   /** For the git proxy only. Never sent to a sandbox. */
   async gitToken(repository: string, installation: number, contents: "read" | "write"): Promise<string> {
@@ -1521,7 +1536,7 @@ export class Hub extends DurableObject<Env> {
 
   private async fireSchedule(row: ScheduleRow): Promise<void> {
     const repository = this.repository
-    const installation = this.ctx.storage.kv.get<number>("installation")
+    const installation = this.storedInstallation()
     if (installation === undefined) throw new Error("no GitHub installation recorded yet")
     const repo = repoRef(repository, installation)
     const ref = `refs/heads/${defaultBranch()}`
@@ -1571,7 +1586,7 @@ export class Hub extends DurableObject<Env> {
       if (status < 500) this.sql.exec("insert or replace into hook values(?,?,'refused',null,?)", o.signature, Date.now(), messageText.slice(0, 500))
       return { ok: false, status, message: messageText }
     }
-    const installation = this.ctx.storage.kv.get<number>("installation")
+    const installation = this.storedInstallation()
     if (installation === undefined) return refuse(503, "no GitHub installation recorded yet; retry after a push or pull request delivery")
     const stored = this.ctx.storage.kv.get<{ digest: string }>("defaultPlan")
     if (stored === undefined) return refuse(503, "the default branch has no evaluated plan yet; push to it first")
@@ -1704,10 +1719,13 @@ export class Hub extends DurableObject<Env> {
 
   // ── What a deploy asks GitHub. Every answer is fresh; what is not known is thrown and asked again. ─────────────
 
-  private repo() {
-    const installation = this.ctx.storage.kv.get<number>("installation")
+  private repo(repository?: string) {
+    if (this.repository === "" && repository !== undefined && repository !== "") {
+      this.ctx.storage.kv.put("repository", repository)
+    }
+    const installation = this.storedInstallation()
     if (installation === undefined) throw new Error("no GitHub delivery has come from this repository yet")
-    return repoRef(this.repository, installation)
+    return repoRef(this.repository || repository || "", installation)
   }
   /** Whether GitHub says a protected branch of this install contains the commit. */
   async protectedCommit(sha: string): Promise<boolean> {
@@ -1756,8 +1774,8 @@ export class Hub extends DurableObject<Env> {
       throw e
     }
   }
-  async environmentSecretNames(environment: string): Promise<ReadonlyArray<{ readonly name: string; readonly updatedAt: string }>> {
-    return (await this.github((gh) => gh.listEnvironmentSecretNames(this.repo(), environment))).secrets
+  async environmentSecretNames(environment: string, repository?: string): Promise<ReadonlyArray<{ readonly name: string; readonly updatedAt: string }>> {
+    return (await this.github((gh) => gh.listEnvironmentSecretNames(this.repo(repository), environment))).secrets
   }
   async deploymentStatus(id: number, status: DeploymentStatusInput): Promise<void> {
     await this.github((gh) => gh.createDeploymentStatus(this.repo(), id, status))

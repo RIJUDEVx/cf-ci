@@ -7,16 +7,19 @@ const flag = (text?: string): boolean => {
   const raw = text?.trim().toLowerCase()
   return raw === "1" || raw === "true" || raw === "yes"
 }
-const { REPOSITORIES, TOOLCHAIN_APT, TOOLCHAIN_KEEP_DOCS, OTEL_EXPORTER_OTLP_ENDPOINT } = env as {
+const { REPOSITORIES, PROTECTED_BRANCHES, TOOLCHAIN_APT, TOOLCHAIN_KEEP_DOCS, OTEL_EXPORTER_OTLP_ENDPOINT } = env as {
   readonly REPOSITORIES: string
+  readonly PROTECTED_BRANCHES?: string
   readonly TOOLCHAIN_APT: string
   readonly TOOLCHAIN_KEEP_DOCS?: string
   readonly OTEL_EXPORTER_OTLP_ENDPOINT?: string
 }
+const protectedBranches = list(PROTECTED_BRANCHES ?? "")
 
 export { Attempt, Egress, Hub, Run, Vault } from "@cf-ci/server"
 const handler = controlPlane({
   repositories: list(REPOSITORIES),
+  ...(protectedBranches.length > 0 ? { protectedBranches } : {}),
   locationHint: "apac",
   toolchain: { apt: list(TOOLCHAIN_APT), run: "", keepDocs: flag(TOOLCHAIN_KEEP_DOCS) },
 })

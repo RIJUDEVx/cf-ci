@@ -14,6 +14,7 @@ interface Seen {
   readonly method: string
   readonly path: string
   readonly body: string
+  readonly authorization: string
 }
 type Answer = { readonly status: number; readonly body?: unknown; readonly headers?: Record<string, string> }
 
@@ -25,7 +26,8 @@ const fakeGitHub = (answer: (seen: Seen, count: number) => Answer) => {
   const client = HttpClient.make((request, url) =>
     Effect.sync(() => {
       const body = request.body._tag === "Uint8Array" ? new TextDecoder().decode(request.body.body) : ""
-      const record = { method: request.method, path: url.pathname + url.search, body }
+      const authorization = request.headers["authorization"] ?? ""
+      const record = { method: request.method, path: url.pathname + url.search, body, authorization }
       seen.push(record)
       const tokenPath = /^\/app\/installations\/\d+\/access_tokens$/.test(url.pathname)
       const reply = tokenPath ? { status: 201, body: { token: "ghs_installation", expires_at: expires } } : answer(record, ++answered)
@@ -182,5 +184,85 @@ describe("truncateUtf8", () => {
 
   it("returns short text unchanged", () => {
     expect(truncateUtf8("ok", 65_535)).toBe("ok")
+  })
+})
+
+describe("token mode (no GitHub App installation)", () => {
+  const providingToken = (gh: ReturnType<typeof fakeGitHub>, token = "ghp_personal_token") =>
+    GitHub.layer({ token: Redacted.make(token) }).pipe(Layer.provide(gh.layer))
+
+  it("reads trees directly with the PAT and never calls /app/installations", async () => {
+    const gh = fakeGitHub(() => ({ status: 200, body: { truncated: false, tree: [] } }))
+    const tree = await Effect.runPromise(
+      Effect.flatMap(Effect.service(GitHub.GitHubClient), (c) => c.getTree({ installationId: 0, owner: "acme", repo: "app" }, SHA)).pipe(
+        Effect.provide(providingToken(gh)),
+      ),
+    )
+    expect(tree.truncated).toBe(false)
+    expect(gh.seen).toHaveLength(1)
+    expect(gh.seen[0]?.authorization).toBe("Bearer ghp_personal_token")
+    expect(gh.seen.some((s) => s.path.startsWith("/app/"))).toBe(false)
+  })
+
+  it("refuses an empty PAT before sending any request", async () => {
+    const gh = fakeGitHub(() => ({ status: 200, body: {} }))
+    const error = await Effect.runPromise(
+      Effect.flatMap(Effect.service(GitHub.GitHubClient), (c) =>
+        c.installationToken({ installationId: 0, repositories: ["app"], permissions: { contents: "read" } }),
+      ).pipe(Effect.flip, Effect.provide(providingToken(gh, "   "))),
+    )
+    expect(error._tag).toBe("ScopeInvalid")
+    expect(gh.seen).toHaveLength(0)
+  })
+
+  it("still enforces repository and permission scoping checks on installationToken", async () => {
+    const gh = fakeGitHub(() => ({ status: 200, body: {} }))
+    const emptyRepos = await Effect.runPromise(
+      Effect.flatMap(Effect.service(GitHub.GitHubClient), (c) =>
+        c.installationToken({ installationId: 0, repositories: [], permissions: { contents: "read" } }),
+      ).pipe(Effect.flip, Effect.provide(providingToken(gh))),
+    )
+    expect(emptyRepos._tag).toBe("ScopeInvalid")
+    expect(gh.seen).toHaveLength(0)
+  })
+
+  it("fails App-only endpoints cleanly with AppKeyInvalid", async () => {
+    const gh = fakeGitHub(() => ({ status: 200, body: [] }))
+    const error = await Effect.runPromise(
+      Effect.flatMap(Effect.service(GitHub.GitHubClient), (c) => c.failedDeliveries(undefined)).pipe(
+        Effect.flip,
+        Effect.provide(providingToken(gh)),
+      ),
+    )
+    expect(error._tag).toBe("AppKeyInvalid")
+    expect(gh.seen).toHaveLength(0)
+  })
+
+  it("posts commit statuses with description truncated to 140 chars and does not retry 5xx", async () => {
+    const gh = fakeGitHub(() => ({ status: 502, body: { message: "bad gateway" } }))
+    const error = await Effect.runPromise(
+      Effect.flatMap(Effect.service(GitHub.GitHubClient), (c) =>
+        c.createCommitStatus(
+          { installationId: 0, owner: "acme", repo: "app" },
+          { sha: SHA, state: "failure", context: "cf-ci / ci", description: "x".repeat(200), targetUrl: "https://ci.example.com/#/run/1" },
+        ),
+      ).pipe(Effect.flip, Effect.provide(providingToken(gh))),
+    )
+    expect(error._tag).toBe("Transient")
+    expect(gh.seen).toHaveLength(1)
+    expect(gh.seen[0]?.path).toBe(`/repos/acme/app/statuses/${SHA}`)
+    const body = JSON.parse(gh.seen[0]!.body) as { description: string; target_url: string; state: string; context: string }
+    expect(body.description).toHaveLength(140)
+    expect(body.target_url).toBe("https://ci.example.com/#/run/1")
+    expect(body.state).toBe("failure")
+    expect(body.context).toBe("cf-ci / ci")
+  })
+
+  it("maps check run statuses and conclusions to commit statuses", () => {
+    expect(GitHub.toCommitStatus({ name: "cf-ci / ci", headSha: SHA, externalId: "run:1", status: "queued", output: { title: "Running", summary: "" } })).toMatchObject({ state: "pending", description: "Running" })
+    expect(GitHub.toCommitStatus({ name: "cf-ci / ci", headSha: SHA, externalId: "run:1", status: "completed", conclusion: "success", output: { title: "success", summary: "" } })).toMatchObject({ state: "success", description: "success" })
+    expect(GitHub.toCommitStatus({ name: "cf-ci / ci", headSha: SHA, externalId: "run:1", status: "completed", conclusion: "neutral" })).toMatchObject({ state: "success", description: "neutral" })
+    expect(GitHub.toCommitStatus({ name: "cf-ci / ci", headSha: SHA, externalId: "run:1", status: "completed", conclusion: "cancelled" })).toMatchObject({ state: "error", description: "cancelled" })
+    expect(GitHub.toCommitStatus({ name: "cf-ci / ci", headSha: SHA, externalId: "run:1", status: "completed", conclusion: "failure" })).toMatchObject({ state: "failure", description: "failure" })
   })
 })

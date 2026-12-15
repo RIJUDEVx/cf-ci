@@ -435,7 +435,7 @@ export const api = async (request: Request, env: Env): Promise<Response> => {
       if (listed !== undefined && !listed.ok) return fail(400, "BadRequest", listed.reason)
       if (listed !== undefined && parts.length === 1) return Response.json({ secrets: listed.value.map((s) => ({ name: s.name, version: s.versions.at(-1) ?? 1, updatedAt: new Date(s.updatedAt).toISOString() })) })
       if (listed !== undefined && parts[1] === "diff") {
-        const theirs = await hub(env, known).environmentSecretNames(environment).catch((e: unknown) => message(e))
+        const theirs = await hub(env, known).environmentSecretNames(environment, known).catch((e: unknown) => message(e))
         if (typeof theirs === "string") return fail(403, "Forbidden", `GitHub did not list the secrets of ${environment}: ${theirs}`)
         const at = new Map(listed.value.map((s) => [s.name, s.updatedAt]))
         return Response.json({

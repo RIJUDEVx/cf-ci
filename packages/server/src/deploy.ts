@@ -72,7 +72,7 @@ export const gateOf = (name: string, facts: EnvironmentFacts, o: {
 }): GateResult => {
   // GitHub would create it, without rules.
   if (facts._tag === "Missing") return { tag: "Denied", reason: `environment ${name} does not exist on GitHub` }
-  if (facts._tag === "Forbidden") return { tag: "Denied", reason: `the GitHub App may not read environment ${name}: ${facts.message}` }
+  if (facts._tag === "Forbidden") return { tag: "Denied", reason: `the GitHub token may not read environment ${name}: ${facts.message}` }
   // Nobody can tell which person is behind the operator's token, so it cannot be told that they did not approve their own run.
   const selfReview = facts.environment.rules.some((r) => r.kind === "required_reviewers" && r.preventSelfReview)
   if (selfReview && o.kind === "manual") return { tag: "Denied", reason: `environment ${name} forbids approving one's own run, and a run started by the operator has no GitHub user: push, or create a deployment` }
