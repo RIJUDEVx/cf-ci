@@ -55,7 +55,7 @@ deployments                               │                                │
 | Package | Name | Owns | Runs in |
 | --- | --- | --- | --- |
 | `packages/plan` | `@cf-ci/plan` | Frozen wire schemas (`Plan`, `ExprNode`, `RunState`, `Command`, `SyncRequest`, `Grant`), `decodePlan`, `evaluate`, `canonicalJson`. | Everywhere |
-| `packages/pipeline` | `@cf-ci/pipeline` | Authoring API (`Pipeline`, `Job`, `Step`, `Expr`, `Network`, `Secret`, `Disk`, `Cache`, `Artifact`, `Service`, `Trigger`, `describe`). | Evaluator, container `Program` host |
+| `packages/pipeline` | `@@rijudevx/cf-ci/pipeline` | Authoring API (`Pipeline`, `Job`, `Step`, `Expr`, `Network`, `Secret`, `Disk`, `Cache`, `Artifact`, `Service`, `Trigger`, `describe`). | Evaluator, container `Program` host |
 | `packages/run` | `@cf-ci/run` | Pure `Run` state machine (`step`, `initial`, `verdictOf`, shard splitting, flaky retry rules). | `Run` DO |
 | `packages/runner` | `@cf-ci/runner` | Container entrypoint (`runner.mjs` / `home.tgz`): claim, evaluator, `Program` host, `Job.compute` host, steps, OCI/services, Docker, zstd transfers, `Spool`, `Syncer`. | Container, Dynamic Worker |
 | `packages/github` | `@cf-ci/github` | GitHub App JWT/installation tokens, webhooks, App manifest, `gitProxy`, environment gates, deployments, file/glob oracle. | Worker / `Hub` DO |

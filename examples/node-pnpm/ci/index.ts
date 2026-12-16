@@ -1,6 +1,6 @@
 // Node + pnpm: install once into a reusable base, then lint, test in shards, build.
 import * as Effect from "effect/Effect"
-import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "cf-ci/pipeline"
+import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "@rijudevx/cf-ci/pipeline"
 
 const deps = Base.make("deps", {
   key: Expr.filesHash("pnpm-lock.yaml"),

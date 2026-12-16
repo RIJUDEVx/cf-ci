@@ -293,18 +293,18 @@ repository webhook in each GitHub repo's Settings → Webhooks afterwards.
 
 ### Publishing the npm package
 
-Users install one package: `cf-ci` on npm. It bundles the workspace
+Users install one package: `@rijudevx/cf-ci` on npm (the bare `cf-ci` name is blocked by the registry's staging uniqueness check, while the scoped name stages fine). It bundles the workspace
 packages `plan`, `api`, `vault`, `pipeline` and `cli` — which stay
-`@cf-ci/*` and private inside the monorepo — as subpaths (`cf-ci/pipeline`,
-`cf-ci/plan`, `cf-ci/api`, `cf-ci/vault`) plus the `cf-ci` bin. The server
-evaluator resolves the same `cf-ci/pipeline` and `cf-ci/plan` specifiers
+`@cf-ci/*` and private inside the monorepo — as subpaths (`@rijudevx/cf-ci/pipeline`,
+`@rijudevx/cf-ci/plan`, `@rijudevx/cf-ci/api`, `@rijudevx/cf-ci/vault`) plus the `cf-ci` bin. The server
+evaluator resolves the same `@rijudevx/cf-ci/pipeline` and `cf-ci/plan` specifiers
 to `@cf-ci/pipeline` and `@cf-ci/plan` in its home (see `SHARED` in
 `packages/runner/src/bundle.ts`), so one import works in the user's editor
 and on the server.
 
 ```bash
 pnpm build:cf-ci           # build the five dist folders, assemble packages/cf-ci/dist
-pnpm publish:cf-ci         # build, then pnpm publish --filter cf-ci --access public
+pnpm publish:cf-ci         # build, then pnpm publish --filter @rijudevx/cf-ci --access public
 npm login                  # once, on the machine that publishes
 ```
 
@@ -312,7 +312,7 @@ npm login                  # once, on the machine that publishes
 `packages/cf-ci/dist/<name>/` and rewrites cross-package imports to relative
 paths between those folders. Bump `packages/cf-ci/package.json` (and the
 five internal versions with it) per release and tag it. A dry run
-(`pnpm publish --filter cf-ci --access public --dry-run --no-git-checks`)
+(`pnpm publish --filter @rijudevx/cf-ci --access public --dry-run --no-git-checks`)
 verifies the tarball without an npm login.
 
 ## Troubleshooting

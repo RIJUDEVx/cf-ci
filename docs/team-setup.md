@@ -107,7 +107,7 @@ Two patterns keep a multi-developer repo fast and prevent teammates from cancell
    ```ts
    // ci/index.ts
    import * as Effect from "effect/Effect"
-   import { Base, Cache, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "cf-ci/pipeline"
+   import { Base, Cache, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "@rijudevx/cf-ci/pipeline"
 
    // Content-derived key so every branch and PR shares the warm dependency disk.
    const deps = Base.make("deps", {

@@ -1,6 +1,6 @@
 // Python + uv: sync the locked environment into a base, then run the test suite.
 import * as Effect from "effect/Effect"
-import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "cf-ci/pipeline"
+import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "@rijudevx/cf-ci/pipeline"
 
 const deps = Base.make("deps", {
   key: Expr.filesHash("uv.lock"),

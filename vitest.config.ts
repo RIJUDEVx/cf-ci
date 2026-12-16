@@ -22,6 +22,8 @@ export default defineConfig({
       "@cf-ci/server": src("server"),
       "@cf-ci/vault": src("vault"),
       // The specifiers pipelines write, from the single published package.
+      "@rijudevx/cf-ci/pipeline": src("pipeline"),
+      "@rijudevx/cf-ci/plan": src("plan"),
       "cf-ci/pipeline": src("pipeline"),
       "cf-ci/plan": src("plan"),
     },

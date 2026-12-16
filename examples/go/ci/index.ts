@@ -1,6 +1,6 @@
 // Go: vet and test on every push and pull request; binary build needs the checks.
 import * as Effect from "effect/Effect"
-import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "cf-ci/pipeline"
+import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "@rijudevx/cf-ci/pipeline"
 
 const mod = Base.make("mod", {
   key: Expr.filesHash("go.sum"),

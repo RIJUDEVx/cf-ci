@@ -16,6 +16,8 @@
       "@cf-ci/runner": ["./packages/runner/src/index.ts"],
       "@cf-ci/server": ["./packages/server/src/index.ts"],
       "@cf-ci/vault": ["./packages/vault/src/index.ts"],
+      "@rijudevx/cf-ci/pipeline": ["./packages/pipeline/src/index.ts"],
+      "@rijudevx/cf-ci/plan": ["./packages/plan/src/index.ts"],
       "cf-ci/pipeline": ["./packages/pipeline/src/index.ts"],
       "cf-ci/plan": ["./packages/plan/src/index.ts"]
     },

@@ -14,7 +14,7 @@
     "build": "pnpm --filter @cf-ci/server build:assets",
     "build:packages": "for p in plan api vault pipeline cli; do effect-tsgo tsc -p packages/$p/tsconfig.publish.json || exit 1; done",
     "build:cf-ci": "pnpm build:packages && node scripts/build-cf-ci-package.mjs",
-    "publish:cf-ci": "pnpm build:cf-ci && pnpm publish --filter cf-ci --access public"
+    "publish:cf-ci": "pnpm build:cf-ci && pnpm publish --filter @rijudevx/cf-ci --access public"
   },
   "devDependencies": {
     "@types/node": "catalog:",

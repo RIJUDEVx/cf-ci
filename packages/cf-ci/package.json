@@ -1,6 +1,6 @@
 {
-  "name": "cf-ci",
-  "version": "0.1.0",
+  "name": "@rijudevx/cf-ci",
+  "version": "0.1.1",
   "description": "Self-hosted CI on Cloudflare Containers: write pipelines in TypeScript with cf-ci/pipeline, and drive your install with the cf-ci CLI.",
   "keywords": [
     "ci",

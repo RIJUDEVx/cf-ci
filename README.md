@@ -24,7 +24,7 @@ push / pull request ─▶ your cf-ci Worker ─▶ Cloudflare Containers ─▶
 ```ts
 // ci/index.ts
 import * as Effect from "effect/Effect"
-import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "cf-ci/pipeline"
+import { Base, Expr, Job, Network, Pipeline, Repository, Step, Trigger } from "@rijudevx/cf-ci/pipeline"
 
 const deps = Base.make("deps", {
   key: Expr.filesHash("pnpm-lock.yaml"),
@@ -80,7 +80,7 @@ see real runs; cloning from GitHub additionally needs a `GITHUB_TOKEN` in
 | --- | --- |
 | Try locally | Node ≥ 24, pnpm, Docker |
 | Run for real | a Cloudflare account on a Workers Paid plan (Containers and Dynamic Workers are paid features), a GitHub repository, and either a fine-grained PAT or a GitHub App (below) |
-| Write pipelines | TypeScript with the one `cf-ci` package (dev dependency for editor support: `pnpm add -D cf-ci effect`, then `import ... from "cf-ci/pipeline"`) |
+| Write pipelines | TypeScript with the one `cf-ci` package (dev dependency for editor support: `pnpm add -D @rijudevx/cf-ci effect`, then `import ... from "@rijudevx/cf-ci/pipeline"`) |
 
 ### GitHub auth: pick one
 
@@ -148,15 +148,15 @@ Fast to start and to fetch, slow per CPU core and on disk writes (Cloudflare's l
 
 ## The npm package
 
-One package on npm: [`cf-ci`](https://www.npmjs.com/package/cf-ci).
+One package on npm: [`@rijudevx/cf-ci`](https://www.npmjs.com/package/@rijudevx/cf-ci).
 
-- In your repo: `pnpm add -D cf-ci effect` gives your editor the pipeline API (`effect` is a peer dependency, so your pipeline and the package share one Effect instance)
-  (`import { Pipeline, Job, Step, Trigger } from "cf-ci/pipeline"`). The
+- In your repo: `pnpm add -D @rijudevx/cf-ci effect` gives your editor the pipeline API (`effect` is a peer dependency, so your pipeline and the package share one Effect instance)
+  (`import { Pipeline, Job, Step, Trigger } from "@rijudevx/cf-ci/pipeline"`). The
   server provides the same modules when it evaluates `ci/index.ts`, so the
   import works on both sides.
-- On your machine: `pnpm add -g cf-ci` (or `pnpm dlx cf-ci ...`) gives you
+- On your machine: `pnpm add -g @rijudevx/cf-ci` (or `pnpm dlx @rijudevx/cf-ci ...`) gives you
   the `cf-ci` command — dispatch, logs, secrets, approvals.
-- Subpaths `cf-ci/plan`, `cf-ci/api` and `cf-ci/vault` carry the plan
+- Subpaths `@rijudevx/cf-ci/plan`, `@rijudevx/cf-ci/api` and `@rijudevx/cf-ci/vault` carry the plan
   contract, the operator-API client and the sealed-secrets cryptography
   the other two build on.
 

@@ -13,7 +13,7 @@ evaluates each one to a plan, so they cannot drift from the API silently.
 To typecheck `ci/index.ts` in your own repo, install the authoring package:
 
 ```bash
-pnpm add -D cf-ci effect
+pnpm add -D @rijudevx/cf-ci effect
 ```
 
 Then point your editor (or `tsc`) at `ci/index.ts`. The package ships its

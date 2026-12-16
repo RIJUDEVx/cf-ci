@@ -136,7 +136,7 @@ In each repository: **Settings → Webhooks → Add webhook**
 Then add cf-ci to the repo and push:
 
 ```bash
-pnpm add -D cf-ci effect
+pnpm add -D @rijudevx/cf-ci effect
 cp -r examples/node-pnpm/ci ./ci     # or python-uv / go; adjust the commands
 git add ci && git commit -m "Add cf-ci" && git push
 ```
@@ -149,7 +149,7 @@ after a minute? Open the console run page first, then
 ### 5. Use the CLI
 
 ```bash
-pnpm add -g cf-ci
+pnpm add -g @rijudevx/cf-ci
 export CF_CI_URL=https://ci.example.com
 export CF_CI_TOKEN=<CF_CI_OPERATOR_TOKEN from your .secrets file>
 cf-ci dispatch --repository owner/repo --pipeline ci --ref main
